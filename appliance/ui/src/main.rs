@@ -793,6 +793,7 @@ fn watch_device(path: PathBuf, sink: Sink, watched: std::sync::Arc<std::sync::Mu
     use std::sync::Mutex;
     const KEY_BACK: u16 = 158;
     const KEY_HOMEPAGE: u16 = 172;
+    const BTN_LEFT: u16 = 272;
     // Menu-type keys remotes send: KEY_MENU 139, KEY_SETUP 141, KEY_COMPOSE 127, KEY_OPTION 357,
     // KEY_INFO 358, KEY_CONTEXT_MENU 438.
     const MENU_KEYS: [u16; 6] = [139, 141, 127, 357, 358, 438];
@@ -837,6 +838,12 @@ fn watch_device(path: PathBuf, sink: Sink, watched: std::sync::Arc<std::sync::Mu
                 continue; // button presses only
             }
             applog::debug!(code, "input device button press");
+            // Some remotes (an air-mouse mode the user can toggle by accident) send OK as a mouse
+            // left-click (BTN_LEFT 272) instead of Enter; treat it as Select so OK still works.
+            if code == BTN_LEFT {
+                (sink.nav)(gamepad::Nav::Select);
+                continue;
+            }
             let slot = match code {
                 KEY_BACK => 0,
                 KEY_HOMEPAGE => 1,
