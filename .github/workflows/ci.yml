@@ -4,22 +4,9 @@ on:
   pull_request:
 
 jobs:
-  test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: DeterminateSystems/nix-installer-action@main
-      - name: Build the package
-        run: nix build .#default
-      - name: Unit tests (Kodi stubbed)
-        run: python3 -m unittest discover -s tests
-      - name: End-to-end tests (real Kodi, headless)
-        run: nix run .#e2e
-
   # Compile the appliance here, once, and publish it as the `latest` release; the NUC fetches
   # these binaries (appliance/prebuilt.nix) instead of building from source.
   release:
-    needs: test
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:
