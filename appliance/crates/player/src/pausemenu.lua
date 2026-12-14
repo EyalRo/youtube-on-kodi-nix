@@ -1,8 +1,9 @@
 -- The playback overlay, drawn by mpv itself (the UI is a separate process and cannot draw on
 -- top of the video). Replaces mpv's OSC.
 --
--- Paused: title, progress and a Settings entry. Settings pick the audio and subtitle track.
--- Playing: a progress bar for a couple of seconds after a seek.
+-- Two modes. Pause mode (video paused): title, progress and a Settings button; Back resumes
+-- playback. Play mode (video playing): no overlay but a progress bar for a couple of seconds
+-- after a seek; Back asks whether to stop. Settings pick the audio and subtitle track.
 --
 -- Remote buttons arrive from the player as `script-message-to pausemenu key <name>` (see
 -- keys.rs), because the player reads the input devices itself; mpv hears no keyboard. So this
@@ -165,7 +166,7 @@ local function draw_bar(with_controls)
         local bx, by, bw, bh = W - 60 - 200, 566, 200, 48
         rect(bx, by, bw, bh, settings_focus and ACCENT or "3A3A3A")
         text(bx + bw / 2, by + bh / 2, 28, "Settings", settings_focus and "000000" or "FFFFFF", 5)
-        local hint = settings_focus and "OK open settings    Up back" or "OK resume    Down settings    Left/Right seek"
+        local hint = settings_focus and "OK open settings    Up/Left/Right deselect    Back resume" or "OK/Back resume    Down settings    Left/Right seek"
         text(W - 60, 676, 24, hint, "B0B0B0", 9)
     end
 end
@@ -388,7 +389,11 @@ local function playback_key(name)
     if name == "stop" then
         mp.commandv("quit")
     elseif name == "back" then
-        ask_to_stop()
+        if paused then
+            mp.set_property_native("pause", false) -- pause mode: Back returns to play mode
+        else
+            ask_to_stop()
+        end
     elseif name == "playpause" then
         mp.set_property_native("pause", not paused)
     elseif name == "ok" then
@@ -398,24 +403,26 @@ local function playback_key(name)
         else
             mp.set_property_native("pause", not paused)
         end
+    elseif paused and settings_focus then
+        -- The Settings button is highlighted: a direction takes the highlight off it
+        -- instead of seeking. Down stays on the button.
+        if name == "up" or name == "left" or name == "right" then
+            settings_focus = false
+            render()
+        end
     elseif name == "left" then
         seek(-10)
     elseif name == "right" then
         seek(30)
     elseif name == "down" then
-        if paused and not settings_focus then
+        if paused then
             settings_focus = true
             render()
         else
             seek(-60)
         end
     elseif name == "up" then
-        if paused and settings_focus then
-            settings_focus = false
-            render()
-        else
-            seek(60)
-        end
+        seek(60)
     end
 end
 

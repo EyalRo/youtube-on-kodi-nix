@@ -1,20 +1,28 @@
 use std::cmp::Reverse;
+use std::collections::BTreeMap;
 
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate};
 use serde::Serialize;
 
-use crate::item::{Item, Kind};
+use crate::item::{DateSource, Item, Kind};
 use crate::systems::{SYSTEMS, system_by_id};
 
-/// The rows that always exist, in display order.
+/// The rows on the home screen, in display order. Games never appear as single titles here:
+/// the two group rows hold one tile per game system and per release year; a group opens as the
+/// row `games:<system>` or `games:year:<year>`.
 pub const FIXED_ROW_IDS: &[&str] = &[
     "everything",
-    "movies",
     "tvshows",
+    "movies",
     "channels",
-    "unwatched",
-    "games",
+    GROUPS_BY_SYSTEM,
+    GROUPS_BY_YEAR,
 ];
+
+/// The home row of system group tiles.
+pub const GROUPS_BY_SYSTEM: &str = "gamegroups-system";
+/// The home row of release-year group tiles.
+pub const GROUPS_BY_YEAR: &str = "gamegroups-year";
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RowInfo {
@@ -25,9 +33,12 @@ pub struct RowInfo {
 
 #[derive(Clone, Copy, PartialEq)]
 enum SortBy {
+    /// Newest `date` first (shows and channels: their newest aired episode).
     Date,
+    /// Oldest `date` first (games: the order they came out).
     OldestDate,
-    UnwatchedDate,
+    /// A stable shuffle of the items not yet watched.
+    Shuffled,
 }
 
 struct RowDef {
@@ -38,25 +49,30 @@ struct RowDef {
 
 fn matches(row_id: &str, item: &Item) -> bool {
     match row_id {
-        "everything" => item.kind != Kind::Game || playable_game(item),
-        "movies" => item.kind == Kind::Movie,
+        // A mix of what is still to watch: single games are not part of it.
+        "everything" => matches!(item.kind, Kind::Movie | Kind::Show | Kind::Channel) && !item.viewed,
+        "movies" => item.kind == Kind::Movie && !item.viewed,
         "tvshows" => item.kind == Kind::Show,
         "channels" => item.kind == Kind::Channel,
-        "unwatched" => {
-            matches!(item.kind, Kind::Show | Kind::Channel)
-                && item.watched > 0
-                && item.unwatched_date.is_some()
-        }
+        // Hidden rows served for tools (artwork sync, tests): every title, and every playable game.
+        "library" => item.kind != Kind::Group && (item.kind != Kind::Game || playable_game(item)),
         "games" => playable_game(item),
         other => match other.strip_prefix("games:") {
-            Some(system) => playable_game(item) && item.system.as_deref() == Some(system),
+            Some(rest) => match rest.strip_prefix("year:") {
+                Some(year) => playable_game(item) && year_of(item).is_some_and(|y| y.to_string() == year),
+                None => playable_game(item) && item.system.as_deref() == Some(rest),
+            },
             None => false,
         },
     }
 }
 
+fn year_of(item: &Item) -> Option<i32> {
+    item.date.map(|d| d.year())
+}
+
 /// A game counts only if its system has a libretro core today. Games of a system
-/// without one (N64) are scanned and stored but hidden from every row until a core
+/// without one are scanned and stored but hidden from every row until a core
 /// is added — otherwise the UI offers games that cannot be launched.
 fn playable_game(item: &Item) -> bool {
     item.kind == Kind::Game
@@ -73,54 +89,30 @@ fn label_of(id: &str) -> &'static str {
         "movies" => "Movies",
         "tvshows" => "TV shows",
         "channels" => "YouTube channels",
-        "unwatched" => "Shows with unwatched episodes",
-        "games" => "Games",
+        GROUPS_BY_SYSTEM => "Games by system",
+        GROUPS_BY_YEAR => "Games by year",
         _ => "",
     }
 }
 
-/// Fixed rows plus one games row per system that has games (by display name).
-fn definitions(items: &[Item]) -> Vec<RowDef> {
-    let mut rows: Vec<RowDef> = FIXED_ROW_IDS
+/// The fixed rows. (Rows `games`, `games:<system>` and `games:year:<year>` are built on request.)
+fn definitions() -> Vec<RowDef> {
+    FIXED_ROW_IDS
         .iter()
         .map(|id| RowDef {
             id: (*id).to_string(),
             label: label_of(id).to_string(),
             sort: match *id {
-                "unwatched" => SortBy::UnwatchedDate,
-                "games" => SortBy::OldestDate,
+                "everything" | "movies" => SortBy::Shuffled,
                 _ => SortBy::Date,
             },
         })
-        .collect();
-    let mut systems: Vec<&str> = items
-        .iter()
-        .filter(|i| playable_game(i))
-        .filter_map(|i| i.system.as_deref())
-        .collect();
-    systems.sort_by_key(|s| system_by_id(s).map_or(*s, |sys| sys.name));
-    systems.dedup();
-    for sid in systems {
-        let label = system_by_id(sid).map_or(sid, |s| s.name);
-        rows.push(RowDef {
-            id: format!("games:{sid}"),
-            label: label.to_string(),
-            sort: SortBy::OldestDate,
-        });
-    }
-    rows
+        .collect()
 }
 
-/// Newest first by `date` (or the newest unwatched date); undated last; ties by title.
-pub fn sort_newest(items: &mut [Item], by_unwatched: bool) {
-    let key = |i: &Item| -> Option<NaiveDate> {
-        if by_unwatched {
-            i.unwatched_date
-        } else {
-            i.date
-        }
-    };
-    items.sort_by_cached_key(|i| (key(i).is_none(), Reverse(key(i)), i.title.to_lowercase()));
+/// Newest first by `date`; undated last; ties by title.
+pub fn sort_newest(items: &mut [Item]) {
+    items.sort_by_cached_key(|i| (i.date.is_none(), Reverse(i.date), i.title.to_lowercase()));
 }
 
 /// Oldest first by `date` (games: the order they came out); undated last; ties by title.
@@ -128,12 +120,83 @@ pub fn sort_oldest(items: &mut [Item]) {
     items.sort_by_cached_key(|i| (i.date.is_none(), i.date, i.title.to_lowercase()));
 }
 
+fn mix(mut x: u64) -> u64 {
+    // splitmix64 finaliser
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// Order by a hash of (seed, id): the same seed gives the same order, and an item that
+/// leaves (or arrives) does not move any other item relative to the rest.
+fn sort_shuffled(items: &mut [Item], seed: u64) {
+    items.sort_by_cached_key(|i| {
+        let h = i.id.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+        (mix(seed ^ h), i.id.clone())
+    });
+}
+
+fn group(id: String, title: String, count: usize, system: Option<String>, date: Option<NaiveDate>) -> Item {
+    Item {
+        id,
+        kind: Kind::Group,
+        title,
+        date,
+        date_source: DateSource::None,
+        label2: if count == 1 { "1 game".to_string() } else { format!("{count} games") },
+        system,
+        art: None,
+        watched: 0,
+        viewed: false,
+        unwatched_date: None,
+    }
+}
+
+/// One tile per game system that has playable games, by display name.
+fn system_groups(items: &[Item]) -> Vec<Item> {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for i in items.iter().filter(|i| playable_game(i)) {
+        if let Some(s) = i.system.as_deref() {
+            *counts.entry(s).or_default() += 1;
+        }
+    }
+    let mut out: Vec<Item> = counts
+        .into_iter()
+        .map(|(sid, n)| {
+            let name = system_by_id(sid).map_or(sid, |s| s.name);
+            group(format!("games:{sid}"), name.to_string(), n, Some(sid.to_string()), None)
+        })
+        .collect();
+    out.sort_by_cached_key(|g| g.title.to_lowercase());
+    out
+}
+
+/// One tile per release year that has playable games, oldest first.
+fn year_groups(items: &[Item]) -> Vec<Item> {
+    let mut counts: BTreeMap<i32, usize> = BTreeMap::new();
+    for y in items.iter().filter(|i| playable_game(i)).filter_map(year_of) {
+        *counts.entry(y).or_default() += 1;
+    }
+    counts
+        .into_iter()
+        .map(|(y, n)| group(format!("games:year:{y}"), y.to_string(), n, None, NaiveDate::from_ymd_opt(y, 1, 1)))
+        .collect()
+}
+
+fn count_of(row_id: &str, items: &[Item]) -> usize {
+    match row_id {
+        GROUPS_BY_SYSTEM => system_groups(items).len(),
+        GROUPS_BY_YEAR => year_groups(items).len(),
+        _ => items.iter().filter(|i| matches(row_id, i)).count(),
+    }
+}
+
 /// Rows with at least one item (Everything always), in display order.
 pub fn list_rows(items: &[Item]) -> Vec<RowInfo> {
-    definitions(items)
+    definitions()
         .into_iter()
         .filter_map(|def| {
-            let count = items.iter().filter(|i| matches(&def.id, i)).count();
+            let count = count_of(&def.id, items);
             (count > 0 || def.id == "everything").then_some(RowInfo {
                 id: def.id,
                 label: def.label,
@@ -143,33 +206,44 @@ pub fn list_rows(items: &[Item]) -> Vec<RowInfo> {
         .collect()
 }
 
-/// The items of one row in display order. Unknown rows are `None`; a supported
-/// game system without games is an empty row, not an error.
-pub fn build_row(row_id: &str, items: &[Item]) -> Option<Vec<Item>> {
-    for def in definitions(items) {
-        if def.id == row_id {
-            let mut out: Vec<Item> = items
-                .iter()
-                .filter(|i| matches(row_id, i))
-                .cloned()
-                .collect();
-            match def.sort {
-                SortBy::OldestDate => sort_oldest(&mut out),
-                other => sort_newest(&mut out, other == SortBy::UnwatchedDate),
-            }
-            return Some(out);
+/// The items of one row in display order; `seed` fixes the order of the shuffled rows
+/// (Everything, Movies). Unknown rows are `None`; a supported game system without games is an
+/// empty row, not an error.
+pub fn build_row(row_id: &str, items: &[Item], seed: u64) -> Option<Vec<Item>> {
+    match row_id {
+        GROUPS_BY_SYSTEM => return Some(system_groups(items)),
+        GROUPS_BY_YEAR => return Some(year_groups(items)),
+        _ => {}
+    }
+    if let Some(def) = definitions().into_iter().find(|d| d.id == row_id) {
+        let mut out: Vec<Item> = items.iter().filter(|i| matches(row_id, i)).cloned().collect();
+        match def.sort {
+            SortBy::Date => sort_newest(&mut out),
+            SortBy::OldestDate => sort_oldest(&mut out),
+            SortBy::Shuffled => sort_shuffled(&mut out, seed),
         }
+        return Some(out);
     }
-    match row_id.strip_prefix("games:") {
-        Some(sid) if SYSTEMS.iter().any(|s| s.id == sid) => Some(Vec::new()),
-        _ => None,
+    if row_id == "library" {
+        let mut out: Vec<Item> = items.iter().filter(|i| matches(row_id, i)).cloned().collect();
+        sort_newest(&mut out);
+        return Some(out);
     }
+    let rest = row_id.strip_prefix("games")?;
+    let known = rest.is_empty()
+        || rest.strip_prefix(":year:").is_some_and(|y| y.parse::<i32>().is_ok())
+        || rest.strip_prefix(':').is_some_and(|sid| SYSTEMS.iter().any(|s| s.id == sid));
+    if !known {
+        return None;
+    }
+    let mut out: Vec<Item> = items.iter().filter(|i| matches(row_id, i)).cloned().collect();
+    sort_oldest(&mut out);
+    Some(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::item::DateSource;
 
     fn d(y: i32, m: u32, day: u32) -> Option<NaiveDate> {
         NaiveDate::from_ymd_opt(y, m, day)
@@ -198,153 +272,185 @@ mod tests {
         }
     }
 
-    /// The same catalog the Python row tests use.
+    fn viewed(mut i: Item) -> Item {
+        i.viewed = true;
+        i
+    }
+
     fn catalog() -> Vec<Item> {
         vec![
             item(Kind::Movie, "Alien", d(1979, 5, 25)),
             item(Kind::Movie, "Heat", d(1995, 1, 1)),
-            item(Kind::Movie, "Undated Movie", None),
-            Item {
-                watched: 1,
-                unwatched_date: d(2013, 9, 29),
-                ..item(Kind::Show, "Breaking Bad", d(2013, 9, 29))
-            },
-            item(Kind::Channel, "Some Channel", d(2024, 6, 2)),
-            Item {
-                watched: 2,
-                ..item(Kind::Show, "Finished Show", d(1999, 1, 1))
-            },
-            item(Kind::Show, "Empty Show", None),
+            viewed(item(Kind::Movie, "Seen Movie", d(2001, 1, 1))),
+            item(Kind::Show, "Breaking Bad", d(2013, 9, 29)),
+            item(Kind::Show, "Old Show", d(1999, 1, 1)),
+            item(Kind::Show, "Undated Show", None),
+            viewed(item(Kind::Show, "Finished Show", d(2020, 1, 1))),
+            item(Kind::Channel, "New Channel", d(2024, 6, 2)),
+            item(Kind::Channel, "Older Channel", d(2023, 1, 1)),
             game("Zelda", "nes", d(1987, 1, 1)),
             game("Sonic", "genesis", d(1991, 6, 1)),
+            game("Metroid", "nes", d(1987, 8, 6)),
             game("No Date", "nes", None),
         ]
     }
 
-    fn titles(row: &str, items: &[Item]) -> Vec<String> {
-        build_row(row, items)
+    fn titles(row: &str, items: &[Item], seed: u64) -> Vec<String> {
+        build_row(row, items, seed)
             .unwrap()
             .into_iter()
             .map(|i| i.title)
             .collect()
     }
 
+    fn ids(items: &[Item]) -> Vec<String> {
+        list_rows(items).into_iter().map(|r| r.id).collect()
+    }
+
     #[test]
-    fn everything_is_newest_first_across_kinds_undated_last() {
-        let order = titles("everything", &catalog());
+    fn rows_are_everything_then_tv_shows_then_the_rest() {
         assert_eq!(
-            order,
-            [
-                "Some Channel",
-                "Breaking Bad",
-                "Finished Show",
-                "Heat",
-                "Sonic",
-                "Zelda",
-                "Alien",
-                "Empty Show",
-                "No Date",
-                "Undated Movie"
-            ]
+            ids(&catalog()),
+            ["everything", "tvshows", "movies", "channels", "gamegroups-system", "gamegroups-year"]
         );
     }
 
     #[test]
-    fn type_rows_filter() {
+    fn there_is_no_unwatched_episodes_row() {
+        assert!(!ids(&catalog()).contains(&"unwatched".to_string()));
+        assert!(build_row("unwatched", &catalog(), 1).is_none());
+    }
+
+    #[test]
+    fn everything_and_movies_hold_only_unwatched_titles_and_no_games() {
         let c = catalog();
-        assert_eq!(titles("movies", &c), ["Heat", "Alien", "Undated Movie"]);
+        let mut all = titles("everything", &c, 7);
+        all.sort();
         assert_eq!(
-            titles("tvshows", &c),
-            ["Breaking Bad", "Finished Show", "Empty Show"]
+            all,
+            ["Alien", "Breaking Bad", "Heat", "New Channel", "Old Show", "Older Channel", "Undated Show"]
         );
-        assert_eq!(titles("channels", &c), ["Some Channel"]);
-        assert_eq!(titles("games", &c), ["Zelda", "Sonic", "No Date"]);
-        assert_eq!(titles("games:nes", &c), ["Zelda", "No Date"]);
+        let mut movies = titles("movies", &c, 7);
+        movies.sort();
+        assert_eq!(movies, ["Alien", "Heat"]);
     }
 
     #[test]
-    fn unwatched_needs_progress_and_an_unwatched_dated_episode() {
-        // Breaking Bad: 1 watched and a dated unwatched episode. The channel has
-        // no progress; Finished Show has nothing unwatched.
-        assert_eq!(titles("unwatched", &catalog()), ["Breaking Bad"]);
+    fn everything_and_movies_are_shuffled_by_seed() {
+        let c: Vec<Item> = (0..40).map(|n| item(Kind::Movie, &format!("m{n:02}"), d(2000, 1, 1))).collect();
+        let a = titles("movies", &c, 1);
+        assert_eq!(a, titles("movies", &c, 1), "one seed, one order");
+        assert_ne!(a, titles("movies", &c, 2), "another seed, another order");
+        let mut sorted = a.clone();
+        sorted.sort();
+        assert_ne!(a, sorted, "not in title order");
+        assert_ne!(titles("everything", &c, 1), titles("everything", &c, 3));
     }
 
     #[test]
-    fn unwatched_row_sorts_by_newest_unwatched_episode() {
-        let mut c = catalog();
-        c[5].unwatched_date = d(2020, 1, 1); // Finished Show gets a newer unwatched episode
-        assert_eq!(titles("unwatched", &c), ["Finished Show", "Breaking Bad"]);
+    fn watching_a_title_does_not_reorder_the_others() {
+        let mut c: Vec<Item> = (0..30).map(|n| item(Kind::Movie, &format!("m{n:02}"), None)).collect();
+        let before = titles("movies", &c, 5);
+        c[11].viewed = true;
+        let after = titles("movies", &c, 5);
+        let expected: Vec<String> = before.into_iter().filter(|t| t != "m11").collect();
+        assert_eq!(after, expected);
+    }
+
+    #[test]
+    fn tv_shows_and_channels_are_newest_episode_first_undated_last() {
+        let c = catalog();
+        assert_eq!(
+            titles("tvshows", &c, 1),
+            ["Finished Show", "Breaking Bad", "Old Show", "Undated Show"]
+        );
+        assert_eq!(titles("channels", &c, 1), ["New Channel", "Older Channel"]);
     }
 
     #[test]
     fn ties_break_by_title_case_insensitively() {
         let c = vec![
-            item(Kind::Movie, "beta", d(2000, 1, 1)),
-            item(Kind::Movie, "Alpha", d(2000, 1, 1)),
-            item(Kind::Movie, "gamma", None),
-            item(Kind::Movie, "Delta", None),
+            item(Kind::Show, "beta", d(2000, 1, 1)),
+            item(Kind::Show, "Alpha", d(2000, 1, 1)),
+            item(Kind::Show, "gamma", None),
+            item(Kind::Show, "Delta", None),
         ];
-        assert_eq!(titles("movies", &c), ["Alpha", "beta", "Delta", "gamma"]);
+        assert_eq!(titles("tvshows", &c, 1), ["Alpha", "beta", "Delta", "gamma"]);
     }
 
     #[test]
-    fn one_games_row_per_system_present_ordered_by_name() {
-        let ids: Vec<String> = list_rows(&catalog()).into_iter().map(|r| r.id).collect();
+    fn games_show_up_only_as_system_and_year_groups() {
+        let c = catalog();
+        let systems = build_row(GROUPS_BY_SYSTEM, &c, 1).unwrap();
+        let labels: Vec<(&str, &str, &str)> = systems
+            .iter()
+            .map(|g| (g.id.as_str(), g.title.as_str(), g.label2.as_str()))
+            .collect();
+        assert_eq!(labels, [("games:genesis", "Genesis", "1 game"), ("games:nes", "NES", "3 games")]);
+        assert!(systems.iter().all(|g| g.kind == Kind::Group));
+        let years = build_row(GROUPS_BY_YEAR, &c, 1).unwrap();
+        let labels: Vec<(&str, &str)> = years.iter().map(|g| (g.id.as_str(), g.label2.as_str())).collect();
         assert_eq!(
-            &ids[ids.len() - 3..],
-            ["games", "games:genesis", "games:nes"]
+            labels,
+            [("games:year:1987", "2 games"), ("games:year:1991", "1 game")],
+            "oldest year first; undated games are in no year"
         );
+        assert!(titles("everything", &c, 1).iter().all(|t| !["Zelda", "Sonic"].contains(&t.as_str())));
+    }
+
+    #[test]
+    fn a_group_opens_as_its_games_oldest_first() {
+        let c = catalog();
+        assert_eq!(titles("games:nes", &c, 1), ["Zelda", "Metroid", "No Date"]);
+        assert_eq!(titles("games:year:1987", &c, 1), ["Zelda", "Metroid"]);
+        assert_eq!(titles("games", &c, 1).len(), 4);
+    }
+
+    #[test]
+    fn the_hidden_library_row_lists_every_title_and_playable_game() {
+        let c = catalog();
+        assert_eq!(titles("library", &c, 1).len(), c.len());
+        assert!(!ids(&c).contains(&"library".to_string()));
     }
 
     #[test]
     fn empty_rows_are_hidden_but_everything_stays() {
         let only_movies = vec![item(Kind::Movie, "Heat", d(1995, 1, 1))];
-        let ids: Vec<String> = list_rows(&only_movies).into_iter().map(|r| r.id).collect();
-        assert_eq!(ids, ["everything", "movies"]);
+        assert_eq!(ids(&only_movies), ["everything", "movies"]);
         let none: Vec<Item> = vec![];
-        let ids: Vec<String> = list_rows(&none).into_iter().map(|r| r.id).collect();
-        assert_eq!(ids, ["everything"]);
+        assert_eq!(ids(&none), ["everything"]);
     }
 
     #[test]
     fn unknown_row_is_none_but_a_supported_empty_system_is_empty() {
         let c = catalog();
-        assert!(build_row("nope", &c).is_none());
-        assert!(build_row("games:atari", &c).is_none());
-        assert_eq!(build_row("games:snes", &c), Some(vec![]));
+        assert!(build_row("nope", &c, 1).is_none());
+        assert!(build_row("games:atari", &c, 1).is_none());
+        assert!(build_row("games:year:abc", &c, 1).is_none());
+        assert_eq!(build_row("games:snes", &c, 1), Some(vec![]));
+        assert_eq!(build_row("games:year:1950", &c, 1), Some(vec![]));
     }
 
     #[test]
     fn counts_match_rows() {
         let rows = list_rows(&catalog());
         let count = |id: &str| rows.iter().find(|r| r.id == id).unwrap().count;
-        assert_eq!(count("everything"), 10);
-        assert_eq!(count("movies"), 3);
-        assert_eq!(count("games"), 3);
-        assert_eq!(count("unwatched"), 1);
+        assert_eq!(count("everything"), 7);
+        assert_eq!(count("movies"), 2);
+        assert_eq!(count("tvshows"), 4);
+        assert_eq!(count(GROUPS_BY_SYSTEM), 2);
+        assert_eq!(count(GROUPS_BY_YEAR), 2);
     }
 
     #[test]
-    fn n64_games_are_playable_and_shown_in_rows() {
-        // N64 has a libretro core (mupen64plus-next) since 2026-10-26, so its
-        // games now appear in the games/games:n64/everything rows.
+    fn n64_games_are_playable_and_grouped() {
         let c = vec![
             game("GoldenEye", "n64", d(1997, 8, 25)),
             game("Aidyn", "n64", None),
             game("Zelda", "nes", d(1987, 1, 1)),
         ];
-        let rows = list_rows(&c);
-        let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
-        assert!(ids.contains(&"games:n64"), "N64 has a core, so it gets a row");
-        // The N64 games appear in the games and everything rows.
-        for row in &rows {
-            for item in build_row(&row.id, &c).unwrap() {
-                if item.system.as_deref() == Some("n64") {
-                    assert!(row.id == "games" || row.id == "games:n64" || row.id == "everything");
-                }
-            }
-        }
-        let games: Vec<Item> = build_row("games", &c).unwrap();
-        assert_eq!(games.len(), 3, "all three games are playable");
+        let systems = build_row(GROUPS_BY_SYSTEM, &c, 1).unwrap();
+        assert!(systems.iter().any(|g| g.id == "games:n64" && g.label2 == "2 games"));
+        assert_eq!(build_row("games", &c, 1).unwrap().len(), 3);
     }
 }

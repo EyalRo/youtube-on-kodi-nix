@@ -5,7 +5,7 @@
 
 rustPlatform.buildRustPackage {
   pname = "media-appliance";
-version = "0.6.1";
+version = "0.7.0";
 
   src = lib.fileset.toSource {
     root = ./.;

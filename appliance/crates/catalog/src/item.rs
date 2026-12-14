@@ -12,6 +12,8 @@ pub enum Kind {
     /// A YouTube channel: a show whose episodes are downloaded videos.
     Channel,
     Game,
+    /// A home-screen tile that stands for a set of games (a system or a release year); never stored.
+    Group,
 }
 
 impl Kind {
@@ -21,6 +23,7 @@ impl Kind {
             Kind::Show => "show",
             Kind::Channel => "channel",
             Kind::Game => "game",
+            Kind::Group => "group",
         }
     }
 

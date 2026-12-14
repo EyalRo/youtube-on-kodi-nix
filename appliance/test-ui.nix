@@ -104,9 +104,7 @@ pkgs.testers.runNixOSTest {
         ui_unit("exit")
         machine.wait_until_succeeds("journalctl -u ui.service --no-pager -o cat | grep -q 'rows loaded'", timeout=60)
         machine.sleep(3)
-        machine.send_key("down")  # movies
-        machine.sleep(1)
-        machine.send_key("down")  # tv shows
+        machine.send_key("down")  # tv shows (the row right after Everything)
         machine.sleep(1)
         machine.send_key("ret")
         machine.wait_until_succeeds("journalctl -u ui.service --no-pager -o cat | grep -q 'page opened'", timeout=30)
@@ -157,7 +155,7 @@ pkgs.testers.runNixOSTest {
         machine.wait_until_succeeds("journalctl -u ui.service --no-pager -o cat | grep -q 'settings opened'", timeout=30)
         machine.sleep(1)
         machine.screenshot("ui-8-settings")
-        assert "\"version\":\"0.6.1\"" in ui_log(), ui_log()
+        assert "\"version\":\"0.7.0\"" in ui_log(), ui_log()
 
     with subtest("a restarted UI paints from the cached rows, and the splash covers the console"):
         ui_unit("exit")

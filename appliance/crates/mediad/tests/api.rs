@@ -101,18 +101,21 @@ async fn health_and_rows() {
 }
 
 #[tokio::test]
-async fn everything_is_newest_first() {
+async fn everything_is_shuffled_by_seed_and_tv_shows_row_exists() {
     let dir = media();
     let app = app(dir.path());
-    let (s, v) = json_of(&app, "GET", "/rows/everything", None).await;
+    let (s, v) = json_of(&app, "GET", "/rows/everything?seed=3", None).await;
     assert_eq!(s, StatusCode::OK);
-    let titles: Vec<_> = v["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|i| i["title"].as_str().unwrap())
-        .collect();
-    assert_eq!(titles, ["Show", "Heat", "Alien"]);
+    let titles = |v: &Value| -> Vec<String> {
+        v["items"].as_array().unwrap().iter().map(|i| i["title"].as_str().unwrap().to_string()).collect()
+    };
+    let mut sorted = titles(&v);
+    sorted.sort();
+    assert_eq!(sorted, ["Alien", "Heat", "Show"]);
+    let (_, again) = json_of(&app, "GET", "/rows/everything?seed=3", None).await;
+    assert_eq!(titles(&v), titles(&again), "the same seed gives the same order");
+    let (_, rows) = json_of(&app, "GET", "/rows", None).await;
+    assert_eq!(rows["rows"][1]["id"], "tvshows", "TV shows come right after Everything");
     assert_eq!(
         json_of(&app, "GET", "/rows/nope", None).await.0,
         StatusCode::NOT_FOUND
@@ -120,7 +123,7 @@ async fn everything_is_newest_first() {
 }
 
 #[tokio::test]
-async fn play_progress_and_unwatched_row() {
+async fn play_and_progress() {
     let dir = media();
     let app = app(dir.path());
     let (_, rows) = json_of(&app, "GET", "/rows/tvshows", None).await;
@@ -158,8 +161,7 @@ async fn play_progress_and_unwatched_row() {
     let (_, item) = json_of(&app, "GET", &format!("/items/{show}"), None).await;
     assert_eq!(item["item"]["watched"], 1);
     assert_eq!(item["episodes"].as_array().unwrap().len(), 2);
-    let (_, unwatched) = json_of(&app, "GET", "/rows/unwatched", None).await;
-    assert_eq!(ids(&unwatched), [show]);
+    assert_eq!(json_of(&app, "GET", "/rows/unwatched", None).await.0, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

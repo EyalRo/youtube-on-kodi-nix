@@ -115,11 +115,14 @@ pkgs.testers.runNixOSTest {
         # The UI polls mediad; it must have loaded the game rows before the down keys can reach them.
         machine.wait_until_succeeds(f"test $(journalctl -u ui.service --no-pager -o cat | grep -c 'rows refreshed' || true) -gt {refreshed}", timeout=60)
         machine.sleep(2)
-        # Focus came back on the movies row (row 1) after the last playback.
+        # Focus came back on the movies row (row 1) after the last playback; the game groups follow it.
         for _ in range(gi[0] - 1):
             machine.send_key("down")
             machine.sleep(1)
-        machine.send_key("ret")
+        machine.send_key("ret")  # the Genesis group tile opens the list of its games
+        machine.wait_until_succeeds("journalctl -u ui.service --no-pager -o cat | grep -q 'show all opened'", timeout=30)
+        machine.sleep(1)
+        machine.send_key("ret")  # the only game
         machine.wait_until_succeeds("journalctl -u ui.service --no-pager -o cat | grep -c 'handing the display to play' | grep -q 2", timeout=30)
         machine.wait_until_succeeds("pgrep -f '[g]enesis_plus_gx_libretro'", timeout=60)
         # RetroArch under software GL takes a while to start; wait until the core is running frames.

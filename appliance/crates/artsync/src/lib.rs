@@ -256,11 +256,12 @@ fn http(addr: &str, method: &str, path: &str) -> Result<(u16, Vec<u8>), String> 
     Ok((status, raw[split + 4..].to_vec()))
 }
 
-/// Every item in the library, as mediad lists them (the "everything" row).
+/// Every item in the library, as mediad lists them (the hidden "library" row: unlike the home
+/// rows it includes watched titles and single games).
 pub fn list_items(addr: &str) -> Result<Vec<Item>, String> {
-    let (status, body) = http(addr, "GET", "/rows/everything")?;
+    let (status, body) = http(addr, "GET", "/rows/library")?;
     if status != 200 {
-        return Err(format!("/rows/everything: HTTP {status}"));
+        return Err(format!("/rows/library: HTTP {status}"));
     }
     let v: Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
     Ok(v["items"]

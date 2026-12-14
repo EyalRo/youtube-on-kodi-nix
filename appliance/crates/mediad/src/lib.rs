@@ -129,6 +129,7 @@ pub fn library_counts(scan: &scanner::Scan) -> LibraryCounts {
             Kind::Show => { c.shows += 1; c.shows_with_art += art; }
             Kind::Channel => { c.channels += 1; c.channels_with_art += art; channel_ids.insert(e.id.as_str()); }
             Kind::Game => { c.games += 1; c.games_with_art += art; }
+            Kind::Group => {}
         }
     }
     for ep in &scan.episodes {
@@ -213,9 +214,26 @@ async fn rows(State(s): State<AppState>) -> ApiResult<Json<Value>> {
     Ok(Json(json!({ "rows": catalog::list_rows(&items) })))
 }
 
-async fn row(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+/// `?seed=N` fixes the order of the shuffled rows (Everything, Movies) so a client can keep one
+/// order while it runs; without it every request is a new shuffle.
+#[derive(Deserialize)]
+struct RowQuery {
+    seed: Option<u64>,
+}
+
+fn fresh_seed() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64)
+}
+
+async fn row(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<RowQuery>,
+) -> ApiResult<Json<Value>> {
     let items = s.store.lock().expect("store lock poisoned").items()?;
-    let items = catalog::build_row(&id, &items).ok_or_else(|| not_found("row"))?;
+    let items = catalog::build_row(&id, &items, q.seed.unwrap_or_else(fresh_seed)).ok_or_else(|| not_found("row"))?;
     Ok(Json(json!({ "id": id, "items": items })))
 }
 

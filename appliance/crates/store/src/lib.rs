@@ -267,6 +267,7 @@ impl Store {
             let viewed = match kind {
                 Kind::Show | Kind::Channel => total > 0 && watched >= total,
                 Kind::Movie | Kind::Game => own.contains(&id),
+                Kind::Group => false,
             };
             let label2 = match kind {
                 Kind::Movie => "Movie".to_string(),
@@ -276,6 +277,7 @@ impl Store {
                     .as_deref()
                     .and_then(system_by_id)
                     .map_or_else(|| "Game".to_string(), |s| s.name.to_string()),
+                Kind::Group => String::new(),
             };
             items.push(Item {
                 id,
@@ -391,7 +393,7 @@ impl Store {
                     }))
                 }
                 Some(Kind::Show) | Some(Kind::Channel) => self.next_episode(id),
-                None => Ok(None),
+                Some(Kind::Group) | None => Ok(None),
             };
         }
         let ep = self
@@ -493,7 +495,7 @@ impl Store {
         match self.is_entry(id)? {
             Some(Kind::Show) | Some(Kind::Channel) => self.episode_ids(id, None),
             Some(Kind::Movie) | Some(Kind::Game) => Ok(vec![id.to_string()]),
-            None => {
+            Some(Kind::Group) | None => {
                 if self.is_episode(id)? {
                     Ok(vec![id.to_string()])
                 } else {

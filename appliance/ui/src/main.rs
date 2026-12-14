@@ -18,6 +18,8 @@ use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, VecModel};
 mod bt;
 mod bluez;
 mod gamepad;
+// Generated posters for the game group tiles.
+mod groups;
 
 slint::include_modules!();
 
@@ -263,6 +265,9 @@ fn open_detail(ui: &App, addr: &str, id: &str, season: usize, ep: usize, cache: 
     Some(detail)
 }
 
+/// Where `launch` reloads the rows from once a playback ends (set at start-up).
+static RELOAD: std::sync::OnceLock<(String, PathBuf)> = std::sync::OnceLock::new();
+
 /// Hand the display to `play` for `id`: exit for the supervisor (default) or run it in-process.
 fn launch(ui: &App, id: &str, inproc: bool, play: &str) {
     tracing::info!(%id, inproc, "handing the display to play");
@@ -288,6 +293,13 @@ fn launch(ui: &App, id: &str, inproc: bool, play: &str) {
             let _ = ui.show();
         }
         ui.set_loading(false);
+        // What was just watched leaves the Everything and Movies rows.
+        if let Some((mediad, cache)) = RELOAD.get() {
+            match load_rows(mediad, cache, true) {
+                Ok(rows) => set_rows_keep_cols(ui, rows),
+                Err(e) => tracing::warn!(error = %e, "cannot reload rows after playback"),
+            }
+        }
     } else {
         // Without this file the supervisor will not run `play`, so the press would do nothing.
         if let Err(e) = std::fs::write(dir.join("launch"), id) {
@@ -313,7 +325,8 @@ fn begin_launch(ui: &App, id: &str, inproc: bool, play: &str) {
 /// A JSON document from mediad. Live fetches are also saved under `cache`, so the next start can
 /// paint from disk (`live = false`) before mediad has answered.
 fn rows_json(addr: &str, path: &str, cache: &Path, live: bool) -> Result<Value, String> {
-    let file = cache.join("json").join(format!("{}.json", path.trim_matches('/').replace('/', "_")));
+    let key = path.split('?').next().unwrap_or(path);
+    let file = cache.join("json").join(format!("{}.json", key.trim_matches('/').replace('/', "_")));
     if !live {
         let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
         return serde_json::from_str(&text).map_err(|e| format!("{}: {e}", file.display()));
@@ -326,6 +339,30 @@ fn rows_json(addr: &str, path: &str, cache: &Path, live: bool) -> Result<Value, 
     Ok(v)
 }
 
+/// Where the shuffled rows (Everything, Movies) get their order: one number per boot, kept in the
+/// state directory so the order survives the UI restarting around a playback, and passed to mediad
+/// so every fetch of a row agrees. Titles that leave a row (watched) do not move the others.
+fn row_seed() -> u64 {
+    static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SEED.get_or_init(|| {
+        let file = state_dir().join("seed");
+        if let Some(n) = std::fs::read_to_string(&file).ok().and_then(|t| t.trim().parse().ok()) {
+            return n;
+        }
+        let n = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos() as u64);
+        let _ = std::fs::create_dir_all(state_dir());
+        let _ = std::fs::write(&file, n.to_string());
+        n
+    })
+}
+
+/// mediad's path for one row, with the shuffle seed.
+fn row_path(id: &str) -> String {
+    format!("/rows/{id}?seed={}", row_seed())
+}
+
 /// The home rows. `live = false` builds them from the cache alone (no network, no downloads).
 fn load_rows(addr: &str, cache: &Path, live: bool) -> Result<Vec<RowData>, String> {
     let _ = std::fs::create_dir_all(cache);
@@ -336,20 +373,21 @@ fn load_rows(addr: &str, cache: &Path, live: bool) -> Result<Vec<RowData>, Strin
             continue;
         }
         let id = info["id"].as_str().unwrap_or_default();
-        let row = rows_json(addr, &format!("/rows/{id}"), cache, live)?;
+        let row = rows_json(addr, &row_path(id), cache, live)?;
         let items = row["items"].as_array().map(|a| a.as_slice()).unwrap_or_default();
         let mut tiles: Vec<TileData> = items
             .iter()
             .take(MAX_TILES)
             .map(|it| {
                 let tid = it["id"].as_str().unwrap_or_default();
-                let art = it["art"].is_string().then(|| load_art(addr, tid, cache, live)).flatten();
+                let art = if it["kind"] == "group" {
+                    Some(group_art(tid))
+                } else {
+                    it["art"].is_string().then(|| load_art(addr, tid, cache, live)).flatten()
+                };
                 tile_data(it, art)
             })
             .collect();
-        if id.starts_with("games") || id == "movies" {
-            mark_years(items, &mut tiles);
-        }
         // A row shows at most MAX_TILES; its last tile opens the whole row as a list.
         if items.len() > MAX_TILES {
             tiles.push(TileData {
@@ -360,7 +398,6 @@ fn load_rows(addr: &str, cache: &Path, live: bool) -> Result<Vec<RowData>, Strin
                 has_art: false,
                 art: Default::default(),
                 viewed: false,
-                year_mark: Default::default(),
             });
         }
         out.push(RowData {
@@ -373,21 +410,11 @@ fn load_rows(addr: &str, cache: &Path, live: bool) -> Result<Vec<RowData>, Strin
     Ok(out)
 }
 
-/// Release year of an item (`date` is `YYYY-MM-DD`), if it has one.
-fn year_of(it: &Value) -> Option<&str> {
-    it["date"].as_str().and_then(|d| d.get(..4)).filter(|y| y.bytes().all(|b| b.is_ascii_digit()))
-}
-
-/// Mark each tile whose year differs from the dated tile before it (and the first dated one), for the separator.
-fn mark_years(items: &[Value], tiles: &mut [TileData]) {
-    let mut prev: Option<&str> = None;
-    for (it, tile) in items.iter().zip(tiles.iter_mut()) {
-        let year = year_of(it);
-        if let Some(y) = year.filter(|y| prev != Some(*y)) {
-            tile.year_mark = y.into();
-        }
-        prev = year.or(prev);
-    }
+/// The poster of a game group tile (`games:nes`, `games:year:1983`).
+fn group_art(id: &str) -> Image {
+    let mut buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(groups::WIDTH, groups::HEIGHT);
+    buf.make_mut_bytes().copy_from_slice(&groups::art(id));
+    Image::from_rgba8(buf)
 }
 
 fn tile_data(it: &Value, art: Option<Image>) -> TileData {
@@ -399,7 +426,6 @@ fn tile_data(it: &Value, art: Option<Image>) -> TileData {
         has_art: art.is_some(),
         art: art.unwrap_or_default(),
         viewed: it["viewed"].as_bool().unwrap_or(false),
-        year_mark: Default::default(),
     }
 }
 
@@ -460,7 +486,7 @@ fn menu_target(ui: &App) -> Option<(String, Option<i32>, String)> {
             .row_data(ui.get_sel_row() as usize)?
             .tiles
             .row_data(ui.get_sel_col() as usize)?;
-        if ui.get_all_open() || tile.kind == "all" {
+        if ui.get_all_open() || matches!(tile.kind.as_str(), "all" | "group") {
             return None;
         }
         Some((tile.id.to_string(), None, tile.title.to_string()))
@@ -539,6 +565,29 @@ fn refresh_after_toggle(
             Ok(rows) => set_rows_keep_cols(ui, rows),
             Err(e) => tracing::warn!(error = %e, "cannot reload rows after watched toggle"),
         }
+    }
+}
+
+/// Open one row as a plain list (no artwork, so a big library opens at once).
+fn show_all(ui: &App, mediad: &str, cache: &Path, row_id: &str, label: SharedString) {
+    match rows_json(mediad, &row_path(row_id), cache, true) {
+        Ok(v) => {
+            let mut items: Vec<TileData> = v["items"]
+                .as_array()
+                .map(|a| a.as_slice())
+                .unwrap_or_default()
+                .iter()
+                .map(|it| tile_data(it, None))
+                .collect();
+            // The full list is for finding a title, so it is alphabetical whatever the row's order.
+            items.sort_by_cached_key(|t| t.title.to_lowercase());
+            tracing::info!(row = row_id, items = items.len(), "show all opened");
+            ui.set_all_title(label);
+            ui.set_all_items(ModelRc::new(VecModel::from(items)));
+            ui.set_sel_all(0);
+            ui.set_all_open(true);
+        }
+        Err(e) => tracing::warn!(error = %e, "cannot load the full row"),
     }
 }
 
@@ -946,6 +995,7 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     }
 
+    let _ = RELOAD.set((mediad.clone(), cache.clone()));
     let ui = App::new()?;
     ui.set_version(env!("CARGO_PKG_VERSION").into());
     // The update checker writes the newest published version to this file; the settings button
@@ -1226,10 +1276,12 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
     {
-        let (page, mediad_c, cache_dir, play) = (page.clone(), mediad.clone(), cache.join("episodes"), play.clone());
+        let (page, mediad_c, cache_dir, play, cache_c) = (page.clone(), mediad.clone(), cache.join("episodes"), play.clone(), cache.clone());
         // Open a show/channel page, or start the movie/game/video.
         let choose = std::rc::Rc::new(move |ui: &App, tile: &TileData| {
-            if matches!(tile.kind.as_str(), "show" | "channel") {
+            if tile.kind == "group" {
+                show_all(ui, &mediad_c, &cache_c, tile.id.as_str(), tile.title.clone());
+            } else if matches!(tile.kind.as_str(), "show" | "channel") {
                 let opened = open_detail(ui, &mediad_c, tile.id.as_str(), 0, 0, &cache_dir);
                 if opened.is_some() {
                     let _ = std::fs::write(state_dir().join("detail"), format!("{} 0 0", tile.id));
@@ -1247,28 +1299,14 @@ fn main() -> Result<(), slint::PlatformError> {
                 tracing::warn!(row, col, "activate on a tile that does not exist");
                 return;
             };
-            if tile.kind == "all" {
-                // The whole row as a plain list: no artwork, so a big library opens at once.
-                let label = rows.row_data(row as usize).map(|r| r.label).unwrap_or_default();
-                match rows_json(&mediad, &format!("/rows/{}", tile.id), &cache, true) {
-                    Ok(v) => {
-                        let mut items: Vec<TileData> = v["items"]
-                            .as_array()
-                            .map(|a| a.as_slice())
-                            .unwrap_or_default()
-                            .iter()
-                            .map(|it| tile_data(it, None))
-                            .collect();
-                        // The full list is for finding a title, so it is alphabetical whatever the row's order.
-                        items.sort_by_cached_key(|t| t.title.to_lowercase());
-                        tracing::info!(row, items = items.len(), "show all opened");
-                        ui.set_all_title(label);
-                        ui.set_all_items(ModelRc::new(VecModel::from(items)));
-                        ui.set_sel_all(0);
-                        ui.set_all_open(true);
-                    }
-                    Err(e) => tracing::warn!(error = %e, "cannot load the full row"),
-                }
+            if matches!(tile.kind.as_str(), "all" | "group") {
+                // "Show all" lists the whole row; a game group lists its games.
+                let label = if tile.kind == "group" {
+                    tile.title.clone()
+                } else {
+                    rows.row_data(row as usize).map(|r| r.label).unwrap_or_default()
+                };
+                show_all(&ui, &mediad, &cache, tile.id.as_str(), label);
                 return;
             }
             let _ = std::fs::create_dir_all(state_dir());
@@ -1424,22 +1462,5 @@ mod update_tests {
         std::fs::write(&f, "0.2.3").unwrap();
         assert_eq!(available_upgrade(path, "0.2.4"), "");
         std::fs::remove_dir_all(&dir).ok();
-    }
-}
-
-#[cfg(test)]
-mod year_tests {
-    use super::*;
-
-    #[test]
-    fn a_tile_is_marked_where_the_year_starts() {
-        let items: Vec<Value> = [Some("1990-01-01"), Some("1990-06-01"), Some("1991-01-01"), Some("1991-02-02"), Some("1993-01-01"), None]
-            .iter()
-            .map(|d| serde_json::json!({ "id": "x", "title": "t", "date": d }))
-            .collect();
-        let mut tiles: Vec<TileData> = items.iter().map(|it| tile_data(it, None)).collect();
-        mark_years(&items, &mut tiles);
-        let marks: Vec<String> = tiles.iter().map(|t| t.year_mark.to_string()).collect();
-        assert_eq!(marks, ["1990", "", "1991", "", "1993", ""]);
     }
 }

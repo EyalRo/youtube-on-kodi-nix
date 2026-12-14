@@ -11,7 +11,7 @@ fn env_or(name: &str, default: &str) -> String {
 fn main() -> ExitCode {
     applog::init("play", "PLAYER_LOG");
     let Some(item) = std::env::args().nth(1) else {
-        eprintln!("usage: play <item id>   (ids come from mediad: GET /rows/everything)");
+        eprintln!("usage: play <item id>   (ids come from mediad: GET /rows/library)");
         return ExitCode::from(2);
     };
     let cfg = Config {

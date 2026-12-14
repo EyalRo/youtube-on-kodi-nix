@@ -18,8 +18,6 @@ export struct TileData {
     has-art: bool,
     /// Everything in it has been watched.
     viewed: bool,
-    /// A games row sorted by release date: the year this tile starts (the previous tile is an earlier year), else empty.
-    year-mark: string,
 }
 
 export struct RowData {
@@ -98,6 +96,17 @@ component Poster inherits Rectangle {
         horizontal-alignment: center;
         vertical-alignment: center;
     }
+    // A game group (a system or a year): its name large on the generated poster.
+    if data.kind == "group": Text {
+        text: data.title;
+        wrap: word-wrap;
+        font-size: data.title.character-count > 5 ? 34px : 60px;
+        font-weight: 800;
+        color: white;
+        width: parent.width - 24px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
     if data.viewed: Rectangle {
         x: parent.width - 44px;
         y: 8px;
@@ -157,7 +166,7 @@ component BarButton inherits Rectangle {
     in property <bool> focused;
     in property <bool> armed;
     in property <string> commands;
-    // A dot on the corner: something here wants attention (an upgrade is available).
+    // A dot on the corner: something here wants attention (an upgrade is available, or a reboot is needed).
     in property <bool> badge;
     width: 60px;
     height: 60px;
@@ -278,7 +287,9 @@ export component App inherits Window {
     default-font-size: 22px;
 
     // The install row of the settings page: only when the box can install and there is something to.
-    property <bool> show-install: can-install && (pending != "" || available != "");
+    property <bool> show-install: can-install && pending == "" && available != "";
+    // Settings -> "Reboot to apply": the first select arms it, the second reboots.
+    property <bool> reboot-armed: false;
 
     property <length> tile-w: 224px;
     property <length> row-h: 480px;
@@ -368,8 +379,8 @@ export component App inherits Window {
     // a level with Back/Escape.
     function settings-key(text: string) {
         if (settings-page == 0) {
-            if (text == Key.UpArrow) { if (set-sel > 0) { set-sel -= 1; moved(); } }
-            else if (text == Key.DownArrow) { if (set-sel < (show-install ? 3 : 2)) { set-sel += 1; moved(); } }
+            if (text == Key.UpArrow) { reboot-armed = false; if (set-sel > 0) { set-sel -= 1; moved(); } }
+            else if (text == Key.DownArrow) { reboot-armed = false; if (set-sel < (show-install ? 3 : 2)) { set-sel += 1; moved(); } }
             else if (text == Key.Return) {
                 if (set-sel == 0) {
                     settings-open = false;
@@ -377,11 +388,22 @@ export component App inherits Window {
                     notice = "Checking for new videos…";
                     notice-timer.running = true;
                 }
-                else if (set-sel == 1) { if (check-msg == "") { check-update(); } }
-                else if (show-install && set-sel == 2) { if (pending == "" && upgrade-state != "running") { install-update(); } }
+                else if (set-sel == 1) {
+                    if (pending != "") {
+                        if (reboot-armed) {
+                            reboot-armed = false;
+                            settings-open = false;
+                            loading-text = "Rebooting…";
+                            loading = true;
+                            power("reboot");
+                        } else { reboot-armed = true; }
+                    }
+                    else if (check-msg == "") { check-update(); }
+                }
+                else if (show-install && set-sel == 2) { if (upgrade-state != "running") { install-update(); } }
                 else { settings-page = 1; bt-sel = 0; bt-actions = false; bt-message = ""; bt-open(); }
             }
-            else { settings-open = false; }
+            else { reboot-armed = false; settings-open = false; }
             return;
         }
         if (text == Key.Home) { leave-controllers(); settings-open = false; return; }
@@ -572,6 +594,7 @@ export component App inherits Window {
             BarButton {
                 focused: on-bar && bar-sel == 1;
                 armed: armed == 1;
+                badge: pending != "";
                 // circular arrow
                 commands: "M20 12 A8 8 0 1 1 17.66 6.34 M20 3.5 V8.5 H15";
             }
@@ -744,23 +767,6 @@ export component App inherits Window {
                     width: tile-w;
                     height: row-h - 60px;
                     property <bool> focused: ri == sel-row && ti == sel-col;
-                    // Year boundary: a line centred in the gap between the posters (the slot edge) and the year
-                    // beside its top, both drawn outside the tile so nothing moves.
-                    if t.year-mark != "": Rectangle {
-                        x: -1px;
-                        y: -20px;
-                        width: 2px;
-                        height: 440px;
-                        background: #4a5866;
-                    }
-                    if t.year-mark != "": Text {
-                        x: 10px;
-                        y: -20px;
-                        text: t.year-mark;
-                        font-size: 20px;
-                        font-weight: 700;
-                        color: #ffd54a;
-                    }
                     Poster {
                         x: 12px;
                         y: parent.focused ? 4px : 10px;
@@ -944,15 +950,14 @@ export component App inherits Window {
             }
             SettingsRow {
                 y: 286px;
-                label: "Check for updates";
+                label: pending != "" ? (reboot-armed ? "Select again to reboot" : "Reboot to apply") : "Check for updates";
                 selected: set-sel == 1;
             }
             if show-install: SettingsRow {
                 y: 352px;
-                label: pending != "" ? "Restart to finish " + pending
-                    : upgrade-state == "running" ? "Installing " + available + "…" : "Install " + available;
+                label: upgrade-state == "running" ? "Installing " + available + "…" : "Install " + available;
                 selected: set-sel == 2;
-                action: pending == "" && upgrade-state != "running";
+                action: upgrade-state != "running";
             }
             SettingsRow {
                 y: show-install ? 418px : 352px;
