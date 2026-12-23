@@ -101,6 +101,11 @@ check_ui() {
 }
 passed=1
 check_ui || passed=
+diag() { vm 'top -b -n1 -H | head -25; P=$(pgrep -x play); for t in /proc/$P/task/*; do echo "$(cat $t/comm) $(cat $t/wchan) $(cut -d" " -f3 $t/stat)"; done; date; journalctl -b -o cat -t cage --no-pager | grep -v "vo/gpu" | tail -n 12 | cut -c1-300; curl -s http://127.0.0.1:8730/rows/library | head -c 600'; }
+diag; sleep 60; diag; shot film-later || true
+echo "=== null audio, no UI spinner change"
+vm 'mkdir -p /run/systemd/system/cage-tty1.service.d; printf "[Service]\nEnvironment=PLAYER_AUDIO_DEVICE=auto\nEnvironment=\"PLAYER_MPV_ARGS=--hwdec=drm --profile=fast --ao=null\"\n" > /run/systemd/system/cage-tty1.service.d/t.conf; systemctl daemon-reload; systemctl restart cage-tty1'
+sleep 45; key ret; sleep 60; diag; shot film-null || true; sleep 30; shot film-null2 || true; diag
 vm "$ui" > "$out/ui.txt"
 vm 'journalctl -b --no-pager' > "$out/journal.txt"
 vm poweroff || true
