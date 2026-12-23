@@ -2,8 +2,11 @@
   description = "Shmetflix: a self-hosted living-room media appliance (library, YouTube, retro games) for NixOS";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-25.11";
+  # Raspberry Pi 5 kernel, firmware, bootloader and FFmpeg. Keeps its own nixpkgs, which its binary
+  # cache is built from.
+  inputs.nixos-raspberrypi.url = "github:nvmd/nixos-raspberrypi/main";
 
-  outputs = { self, nixpkgs }:
+  outputs = { self, nixpkgs, nixos-raspberrypi }:
     let
       systems = [ "x86_64-linux" "aarch64-linux" ];
       forAll = f: nixpkgs.lib.genAttrs systems (s: f nixpkgs.legacyPackages.${s});
@@ -44,6 +47,11 @@
           })
           "${nixpkgs}/nixos/modules/virtualisation/qemu-vm.nix"
         ];
+      };
+
+      # Raspberry Pi 5, as a micro-SD card image: see appliance/rpi5.nix
+      nixosConfigurations.rpi5 = nixos-raspberrypi.lib.nixosSystem {
+        modules = [ ./appliance/rpi5.nix ];
       };
 
       # VM test: nix build .#checks.x86_64-linux.appliance -L

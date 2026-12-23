@@ -1,0 +1,52 @@
+name: rpi5-image
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - flake.nix
+      - flake.lock
+      - appliance/**
+      - .github/workflows/rpi5-image.yml
+
+permissions:
+  contents: read
+
+jobs:
+  # The Raspberry Pi 5 micro-SD card image (appliance/rpi5.nix), kept as a workflow artifact.
+  image:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          extra_nix_config: |
+            extra-experimental-features = nix-command flakes
+            extra-substituters = https://nixos-raspberrypi.cachix.org
+            extra-trusted-public-keys = nixos-raspberrypi.cachix.org-1:4iMO9LXa8BqhU+Rpg6LQKiGa2lsNh/j2oiYLNOQ5sPI=
+      - name: Build the image
+        run: |
+          df -h /
+          nix build -L .#nixosConfigurations.rpi5.config.system.build.sdImage --out-link image
+          df -h /
+          ls -lh image/sd-image
+      - name: Boot the image in QEMU
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq qemu-system-arm ffmpeg imagemagick socat mtools zstd jq
+          sudo appliance/test-rpi5-boot.sh image/sd-image/*.img.zst boot-test
+      - if: always()
+        run: "[ ! -d boot-test ] || sudo chown -R $USER boot-test"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: boot-test
+          path: boot-test
+          retention-days: 14
+      - uses: actions/upload-artifact@v7
+        with:
+          path: image/sd-image/*.img.zst
+          archive: false
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: error
