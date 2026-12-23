@@ -53,7 +53,8 @@ qemu-system-aarch64 -M virt,gic-version=3 -cpu cortex-a76 -smp 4 -m 4096 \
   -append "$(cat "$work/cmdline.txt") console=ttyAMA0" \
   -drive "file=$work/disk.img,format=raw,if=none,id=sd,cache=unsafe" -device virtio-blk-device,drive=sd \
   -netdev user,id=n,hostfwd=tcp:127.0.0.1:2222-:22 -device virtio-net-device,netdev=n \
-  -device virtio-gpu-device,xres=1920,yres=1080 -device virtio-keyboard-device \
+  -global virtio-mmio.force-legacy=false -device virtio-gpu-device,xres=1920,yres=1080 \
+  -device qemu-xhci -device usb-kbd \
   -monitor "unix:$work/monitor,server,nowait" -display none -serial "file:$out/console.log" &
 qemu=$!
 
@@ -73,7 +74,7 @@ vm 'journalctl -b --no-pager' > "$out/journal.txt"
 ffmpeg -v error -f lavfi -i testsrc2=s=640x360:r=24:d=600 -f lavfi -i sine=d=600 \
   -c:v libx265 -preset ultrafast -pix_fmt yuv420p10le -x265-params log-level=error -c:a ac3 "$work/film.mkv"
 vm 'set -e; systemctl stop media-retry.timer; for d in movies tv roms youtube; do mkdir -p /media/$d; mount -t tmpfs tmpfs /media/$d; done; mkdir "/media/movies/Test Film (2020)"; cat > "/media/movies/Test Film (2020)/Test Film (2020).mkv"' < "$work/film.mkv"
-vm 'systemctl reset-failed mediad; systemctl start mediad'
+vm 'systemctl reset-failed mediad; systemctl start mediad; ls -l /dev/dri'
 retry() { local n; for ((n = 0; n < $1; n++)); do vm "$2" && return; sleep 5; done; echo "gave up on: $2"; return 1; }
 retry 12 'curl -fsS http://127.0.0.1:8730/health | grep -q "\"entries\":1"'
 
@@ -88,7 +89,8 @@ shot() {
   echo "--- $1: $colours colours"
   [ "$colours" -gt 100 ]
 }
-ui='journalctl -b -u cage-tty1 --no-pager -o cat'
+# The compositor runs in a login session, outside its unit's own log.
+ui='journalctl -b --no-pager -o cat -t cage'
 check_ui() {
   # The UI started before the library was there; start it again as a boot with the NAS up would.
   vm 'systemctl restart cage-tty1' && retry 36 "$ui | grep -q 'rows loaded'" && sleep 20 && shot ui || return 1
