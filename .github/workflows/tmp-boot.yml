@@ -12,11 +12,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: |
-          sudo apt-get update -q && sudo apt-get install -yq qemu-system-arm mtools zstd jq
+          sudo apt-get update -q && sudo apt-get install -yq qemu-system-arm ffmpeg imagemagick socat mtools zstd jq
           gh api repos/$GITHUB_REPOSITORY/actions/artifacts/17623050652/zip > /tmp/i.img.zst; ls -l /tmp/i.img.zst
         env: { GH_TOKEN: "${{ github.token }}" }
-      - run: |
-          export VM_PROBE='vm "systemctl status cage-tty1 mediad artsync avahi-daemon --no-pager -n 30; ls /dev/dri /dev/fb0 /dev/snd; zcat /proc/config.gz | grep -E \"DRM_VIRTIO|VKMS|PCI_HOST_GENERIC|SND_VIRTIO|DRM_SIMPLEDRM|_64K_PAGES|16K\"; find /run/booted-system/kernel-modules/ -name \"vkms*\" -o -name \"virtio*gpu*\"; ip -br a" 2>&1 | tee $out/probe.txt || true'
-          sudo -E env VM_PROBE="$VM_PROBE" appliance/test-rpi5-boot.sh /tmp/i.img.zst out
+      - run: sudo appliance/test-rpi5-boot.sh /tmp/i.img.zst out
       - if: always()
-        run: for f in out/probe.txt out/system.txt out/config.txt out/console.log out/journal.txt; do echo "=== $f"; sudo tail -n 1500 $f; done
+        run: |
+          sudo chmod -R a+rX out
+          for f in ui.txt system.txt journal.txt; do echo "=== $f"; tail -n 1200 out/$f | cut -c1-500; done
+          for f in out/*.png; do convert $f -resize 960x -quality 60 s.jpg; echo "=== B64 $f"; base64 -w 4000 s.jpg; done

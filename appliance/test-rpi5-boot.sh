@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Boots the Pi 5 card image in QEMU: its own kernel, initrd and root file system, on QEMU's generic
-# ARM board (QEMU has no Pi 5). Covers the kernel up to the running services. The Pi's firmware
-# stage, device tree, HDMI, GPU and HEVC decoder are not covered.
+# ARM board (QEMU has no Pi 5). Covers the kernel, the services, the UI on a virtual display and a
+# film played from the UI on the CPU. The Pi's firmware stage, device tree, HDMI (picture and
+# sound), GPU and HEVC decoder are not covered.
 #
 #   test-rpi5-boot.sh nixos-image-rpi5-kernel.img[.zst] [output directory]
 #
-# Needs qemu-system-aarch64, mtools, zstd, jq, util-linux, ssh and root (to mount a copy of the image).
+# Needs qemu-system-aarch64, ffmpeg, imagemagick, socat, mtools, zstd, jq, util-linux, ssh and root (to mount a copy of the image).
 set -euo pipefail
 image=$1
 out=${2:-boot-test}
@@ -52,7 +53,8 @@ qemu-system-aarch64 -M virt,gic-version=3 -cpu cortex-a76 -smp 4 -m 4096 \
   -append "$(cat "$work/cmdline.txt") console=ttyAMA0" \
   -drive "file=$work/disk.img,format=raw,if=none,id=sd,cache=unsafe" -device virtio-blk-device,drive=sd \
   -netdev user,id=n,hostfwd=tcp:127.0.0.1:2222-:22 -device virtio-net-device,netdev=n \
-  ${QEMU_EXTRA:-} -display none -serial "file:$out/console.log" &
+  -device virtio-gpu-device,xres=1920,yres=1080 -device virtio-keyboard-device \
+  -monitor "unix:$work/monitor,server,nowait" -display none -serial "file:$out/console.log" &
 qemu=$!
 
 vm() { ssh -q -i "$work/key" -p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=20 root@127.0.0.1 "$@"; }
@@ -67,10 +69,39 @@ echo "--- ssh is up after ${SECONDS}s"
 vm 'uname -a; getconf PAGESIZE; systemctl is-system-running --wait; systemctl --failed --no-legend --plain; df -h /; lsblk; nproc' 2>&1 | tee "$out/system.txt" || true
 vm 'journalctl -b --no-pager' > "$out/journal.txt"
 
-# There is no NAS here: stand in for the library with empty directories, and the library daemon must start.
-vm 'set -e; systemctl stop media-retry.timer; for d in movies tv roms youtube; do mountpoint -q /media/$d || { mkdir -p /media/$d; mount -t tmpfs tmpfs /media/$d; }; done; systemctl reset-failed mediad || true; systemctl start mediad; sleep 5; systemctl is-active mediad; curl -fsS http://127.0.0.1:8730/health' | tee "$out/mediad.txt"
-eval "${VM_PROBE:-true}"
+# There is no NAS here: stand in for the library with one film, and the library daemon must list it.
+ffmpeg -v error -f lavfi -i testsrc2=s=640x360:r=24:d=600 -f lavfi -i sine=d=600 \
+  -c:v libx265 -preset ultrafast -pix_fmt yuv420p10le -x265-params log-level=error -c:a ac3 "$work/film.mkv"
+vm 'set -e; systemctl stop media-retry.timer; for d in movies tv roms youtube; do mkdir -p /media/$d; mount -t tmpfs tmpfs /media/$d; done; mkdir "/media/movies/Test Film (2020)"; cat > "/media/movies/Test Film (2020)/Test Film (2020).mkv"' < "$work/film.mkv"
+vm 'systemctl reset-failed mediad; systemctl start mediad'
+retry() { local n; for ((n = 0; n < $1; n++)); do vm "$2" && return; sleep 5; done; echo "gave up on: $2"; return 1; }
+retry 12 'curl -fsS http://127.0.0.1:8730/health | grep -q "\"entries\":1"'
+
+key() { echo "sendkey $1" | socat - "unix-connect:$work/monitor" > /dev/null; sleep 3; }
+# A screenshot, which must not be a blank screen.
+shot() {
+  echo "screendump $work/$1.ppm" | socat - "unix-connect:$work/monitor" > /dev/null
+  sleep 3
+  convert "$work/$1.ppm" "$out/$1.png"
+  local colours
+  colours=$(identify -format %k "$out/$1.png")
+  echo "--- $1: $colours colours"
+  [ "$colours" -gt 100 ]
+}
+ui='journalctl -b -u cage-tty1 --no-pager -o cat'
+check_ui() {
+  # The UI started before the library was there; start it again as a boot with the NAS up would.
+  vm 'systemctl restart cage-tty1' && retry 36 "$ui | grep -q 'rows loaded'" && sleep 20 && shot ui || return 1
+  key ret
+  shot detail || return 1
+  vm 'pgrep -x play' > /dev/null || key ret
+  retry 24 'pgrep -x play > /dev/null' && sleep 40 && shot film && vm 'pgrep -x play' > /dev/null
+}
+passed=1
+check_ui || passed=
+vm "$ui" > "$out/ui.txt"
 vm 'journalctl -b --no-pager' > "$out/journal.txt"
 vm poweroff || true
 timeout 120 tail --pid=$qemu -f /dev/null || true
+[ -n "$passed" ] || { echo "--- the UI check failed"; exit 1; }
 echo "--- boot test passed"
