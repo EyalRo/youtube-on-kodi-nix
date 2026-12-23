@@ -1,0 +1,22 @@
+name: tmp-boot
+on:
+  push:
+    branches: [rpi5-boot-test]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  boot:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update -q && sudo apt-get install -yq qemu-system-arm mtools zstd jq
+          gh api repos/$GITHUB_REPOSITORY/actions/artifacts/17623050652/zip > /tmp/i.img.zst; ls -l /tmp/i.img.zst
+        env: { GH_TOKEN: "${{ github.token }}" }
+      - run: |
+          export VM_PROBE='vm "systemctl status cage-tty1 mediad artsync avahi-daemon --no-pager -n 30; ls /dev/dri /dev/fb0 /dev/snd; zcat /proc/config.gz | grep -E \"DRM_VIRTIO|VKMS|PCI_HOST_GENERIC|SND_VIRTIO|DRM_SIMPLEDRM|_64K_PAGES|16K\"; find /run/booted-system/kernel-modules/ -name \"vkms*\" -o -name \"virtio*gpu*\"; ip -br a" 2>&1 | tee $out/probe.txt || true'
+          sudo -E env VM_PROBE="$VM_PROBE" appliance/test-rpi5-boot.sh /tmp/i.img.zst out
+      - if: always()
+        run: for f in out/probe.txt out/system.txt out/config.txt out/console.log out/journal.txt; do echo "=== $f"; sudo tail -n 1500 $f; done
