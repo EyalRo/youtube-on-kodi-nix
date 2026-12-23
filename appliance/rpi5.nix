@@ -2,8 +2,8 @@
 #   nix build .#nixosConfigurations.rpi5.config.system.build.sdImage   (on an aarch64 machine)
 # .github/workflows/rpi5-image.yml builds it on GitHub's ARM runners.
 #
-# **Untested on the hardware**: the display, audio and decoder values below come from the Pi and mpv
-# sources, not from a running Pi 5.
+# test-rpi5-boot.sh boots the image in QEMU and plays a film. **Untested on the hardware**: the HDMI,
+# audio and decoder values below come from the Pi and mpv sources, not from a running Pi 5.
 { config, lib, pkgs, nixos-raspberrypi, ... }:
 
 let
@@ -134,6 +134,9 @@ in
   # ---- the appliance ------------------------------------------------------------------------------
   hardware.graphics.enable = true;
   hardware.bluetooth.powerOnBoot = true;
+
+  # Without -d the UI makes room for a window title bar, which leaves a black strip at the bottom.
+  services.cage.extraArguments = [ "-d" ];
 
   services.media-appliance = {
     enable = true;

@@ -30,6 +30,19 @@ jobs:
           nix build -L .#nixosConfigurations.rpi5.config.system.build.sdImage --out-link image
           df -h /
           ls -lh image/sd-image
+      - name: Boot the image in QEMU
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq qemu-system-arm ffmpeg imagemagick socat mtools zstd jq
+          sudo appliance/test-rpi5-boot.sh image/sd-image/*.img.zst boot-test
+      - if: always()
+        run: "[ ! -d boot-test ] || sudo chown -R $USER boot-test"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: boot-test
+          path: boot-test
+          retention-days: 14
       - uses: actions/upload-artifact@v7
         with:
           path: image/sd-image/*.img.zst
