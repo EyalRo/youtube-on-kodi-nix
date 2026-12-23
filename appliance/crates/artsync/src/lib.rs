@@ -744,10 +744,15 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let serve = std::thread::spawn(move || {
             // Answer the first probe: the listener is already bound, so
-            // wait_for_mediad_bounded succeeds on that single poll. Reply and close
-            // with a graceful shutdown so the client's read_to_end sees EOF (a plain
-            // drop can send RST instead).
+            // wait_for_mediad_bounded succeeds on that single poll. Read the whole request
+            // before replying: closing a socket with unread data sends RST, which fails the
+            // probe, and nothing listens for a second one.
             let Ok((mut s, _)) = listener.accept() else { return };
+            let mut request = Vec::new();
+            let mut byte = [0u8; 1];
+            while !request.ends_with(b"\r\n\r\n") && matches!(std::io::Read::read(&mut s, &mut byte), Ok(1)) {
+                request.push(byte[0]);
+            }
             let _ = std::io::Write::write_all(&mut s, b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n");
             let _ = s.shutdown(std::net::Shutdown::Write);
             drop(s);
