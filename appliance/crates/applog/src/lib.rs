@@ -12,8 +12,10 @@
 //! (a dependency's trace events once flooded the log server and held up the UI's reboot).
 //!
 //! Shipping is strictly best-effort: events are handed to an unbounded channel drained by a
-//! background thread, which sends everything that is waiting in one request; a failed push is
-//! dropped. Each record carries the time it was logged (`_time`), not the time it arrived.
+//! background thread, which sends everything that is waiting in one request. While the server
+//! cannot be reached (the UI starts before the network is up) the events wait, up to [`KEEP`] of
+//! them, and go out when it answers. Each record carries the time it was logged (`_time`), not the
+//! time it arrived.
 //! Logging must never block or crash the app.
 //! Call [`flush`] before a oneshot process exits, and [`sync_ship`] for an event that must land
 //! before shutdown (the UI's power events).
@@ -24,12 +26,13 @@
 //! expands `debug!` to nothing: no call site, no level check, no arguments evaluated. `info!`,
 //! `warn!` and `error!` stay plain `tracing` calls; they are the logs a production box keeps.
 
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
 use tracing::field::{Field, Visit};
@@ -77,6 +80,10 @@ const MSG_FIELD: &str = "_msg";
 const TIME_FIELD: &str = "_time";
 /// The most events sent in one request.
 const BATCH: usize = 500;
+/// The most events kept while the server cannot be reached; past it the oldest are dropped.
+const KEEP: usize = 10_000;
+/// How long to wait before trying an unreachable server again.
+const RETRY: Duration = Duration::from_secs(2);
 
 /// One item on the shipping channel: either a ready jsonline body, or a flush barrier whose
 /// sender is signalled once the queue ahead of it has been drained.
@@ -234,8 +241,8 @@ pub fn init_with_default(service: &str, filter_var: &str, default: &str) {
     let _ = sub.try_init();
 }
 
-/// Block until every event pushed before this call has been sent to VictoriaLogs (for oneshot
-/// processes before they exit). No-op when `VLOGS` is unset.
+/// Block until every event pushed before this call has been sent to VictoriaLogs, or could not be
+/// (for oneshot processes before they exit). No-op when `VLOGS` is unset.
 pub fn flush() {
     let (ack, receiver) = mpsc::sync_channel::<()>(0);
     let guard = SENDER.lock().unwrap();
@@ -272,11 +279,12 @@ pub fn sync_ship(service: &str, message: &str, extra: &[(&str, Value)]) {
     post(ship, &body);
 }
 
-/// POST a jsonline body (one or more records, one per line) to VictoriaLogs over a short-lived TCP connection and read the
-/// reply. Best-effort.
-fn post(ship: &Ship, body: &[u8]) {
+/// POST a jsonline body (one or more records, one per line) to VictoriaLogs over a short-lived TCP
+/// connection and read the reply. False when the server never got it. A missing or bad reply counts
+/// as sent: sending again could store every record twice.
+fn post(ship: &Ship, body: &[u8]) -> bool {
     let Ok(mut s) = TcpStream::connect_timeout(&ship.addr, Duration::from_secs(2)) else {
-        return;
+        return false;
     };
     let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
@@ -286,38 +294,60 @@ fn post(ship: &Ship, body: &[u8]) {
         ship.host_header,
         body.len() + 1
     );
-    let _ = s.write_all(head.as_bytes());
-    let _ = s.write_all(body);
-    let _ = s.write_all(b"\n");
+    if s.write_all(head.as_bytes()).and_then(|()| s.write_all(body)).and_then(|()| s.write_all(b"\n")).is_err() {
+        return false;
+    }
     let mut buf = Vec::new();
     let _ = s.read_to_end(&mut buf);
+    true
 }
 
-/// Drain the shipping channel: everything that is waiting goes out in one request, up to `BATCH`
-/// events; a flush barrier is acknowledged once the events ahead of it have been sent. Stops when
-/// the channel is closed (the process is exiting).
+/// Drain the shipping channel: everything that is waiting goes out in requests of up to `BATCH`
+/// events. When the server cannot be reached the events stay, and are tried again every `RETRY`. A
+/// flush barrier gets one try at once, and its answer either way. Stops when the channel is closed
+/// (the process is exiting).
 fn drain(rx: Receiver<Item>, ship: &Ship) {
-    while let Ok(first) = rx.recv() {
-        let (mut body, mut acks, mut next) = (Vec::new(), Vec::new(), Some(first));
-        for _ in 0..BATCH {
-            match next.take().or_else(|| rx.try_recv().ok()) {
-                Some(Item::Line(line)) => {
-                    if !body.is_empty() {
-                        body.push(b'\n');
-                    }
-                    body.extend_from_slice(&line);
-                }
-                Some(Item::Flush(ack)) => {
-                    acks.push(ack);
+    let mut waiting: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut retry_at: Option<Instant> = None;
+    loop {
+        let mut next = match retry_at {
+            None => match rx.recv() {
+                Ok(item) => Some(item),
+                Err(_) => return,
+            },
+            Some(at) => match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
+                Ok(item) => Some(item),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return,
+            },
+        };
+        let mut ack = None;
+        while let Some(item) = next {
+            match item {
+                Item::Line(line) => waiting.push_back(line),
+                Item::Flush(a) => {
+                    ack = Some(a);
                     break;
                 }
-                None => break,
             }
+            next = if waiting.len() < KEEP { rx.try_recv().ok() } else { None };
         }
-        if !body.is_empty() {
-            post(ship, &body);
+        while waiting.len() > KEEP {
+            waiting.pop_front();
         }
-        for ack in acks {
+        if ack.is_none() && retry_at.is_some_and(|at| Instant::now() < at) {
+            continue;
+        }
+        while !waiting.is_empty() {
+            let count = waiting.len().min(BATCH);
+            let body = waiting.make_contiguous()[..count].join(&b'\n');
+            if !post(ship, &body) {
+                break;
+            }
+            waiting.drain(..count);
+        }
+        retry_at = (!waiting.is_empty()).then(|| Instant::now() + RETRY);
+        if let Some(ack) = ack {
             let _ = ack.send(());
         }
     }
@@ -448,6 +478,41 @@ mod tests {
         assert!(lines.iter().filter(|l| l["_msg"] == "a busy app").count() > 20, "{} lines", lines.len());
         assert!(lines.iter().all(|l| l["level"] != "trace"), "a trace event was shipped");
         assert!(lines.iter().all(|l| l["_time"].as_str().is_some_and(|t| t.ends_with('Z'))), "{lines:?}");
+    }
+
+    /// At boot the UI logs before the network is up: those records must still arrive, once and in
+    /// order, when the server can be reached.
+    #[test]
+    fn events_wait_for_an_unreachable_server() {
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = free.local_addr().unwrap();
+        drop(free);
+        let (tx, rx) = mpsc::channel();
+        let ship: &'static Ship = Box::leak(Box::new(Ship { addr, host_header: addr.to_string() }));
+        std::thread::spawn(move || drain(rx, ship));
+        tx.send(Item::Line(b"{\"n\":1}".to_vec())).unwrap();
+        // A flush does not wait for a server that is not there.
+        let (ack, acked) = mpsc::sync_channel(0);
+        tx.send(Item::Flush(ack)).unwrap();
+        acked.recv_timeout(Duration::from_secs(1)).expect("the flush was held up");
+        tx.send(Item::Line(b"{\"n\":2}".to_vec())).unwrap();
+
+        let server = std::net::TcpListener::bind(addr).unwrap();
+        server.set_nonblocking(true).unwrap();
+        let (mut got, until) = (String::new(), Instant::now() + RETRY * 3);
+        while Instant::now() < until {
+            let Ok((mut s, _)) = server.accept() else {
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            };
+            s.set_nonblocking(false).unwrap();
+            s.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+            let mut raw = Vec::new();
+            let _ = s.read_to_end(&mut raw);
+            let _ = s.write_all(b"HTTP/1.0 200 OK\r\n\r\n");
+            got.push_str(String::from_utf8_lossy(&raw).split_once("\r\n\r\n").unwrap().1);
+        }
+        assert_eq!(got, "{\"n\":1}\n{\"n\":2}\n");
     }
 
     #[test]
