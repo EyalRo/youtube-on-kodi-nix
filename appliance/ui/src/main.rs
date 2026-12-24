@@ -20,6 +20,12 @@ mod bluez;
 mod gamepad;
 // Generated posters for the game group tiles.
 mod groups;
+// Whether the library (mediad, and so the NAS) can be used yet.
+mod library;
+// Posters decoded off the UI thread.
+mod pictures;
+// The tick when the focus moves.
+mod sound;
 // How long the screens take to appear, for the logs.
 mod timing;
 
@@ -109,14 +115,6 @@ fn get_json(addr: &str, path: &str) -> Result<Value, String> {
     serde_json::from_slice(&body).map_err(|e| format!("{path}: {e}"))
 }
 
-/// Fetch an item's artwork into the cache and decode it.
-fn load_art(addr: &str, id: &str, cache: &Path, live: bool, load: &mut timing::Load) -> Option<Image> {
-    let started = Instant::now();
-    let (art, fetched) = find_art(addr, id, cache, live);
-    count_art(load, started, art.is_some(), fetched);
-    art
-}
-
 /// Add one picture to what a load did.
 fn count_art(load: &mut timing::Load, started: Instant, found: bool, fetched: bool) {
     load.art += started.elapsed();
@@ -127,25 +125,16 @@ fn count_art(load: &mut timing::Load, started: Instant, found: bool, fetched: bo
     }
 }
 
-/// The picture, and whether it had to be fetched.
-fn find_art(addr: &str, id: &str, cache: &Path, live: bool) -> (Option<Image>, bool) {
-    // A poster already on disk is used as it is: decoding it is cheap, fetching it is not.
-    for ext in ["jpg", "png", "webp"] {
-        let file = cache.join(format!("{id}.{ext}"));
-        if file.exists() {
-            if let Ok(img) = Image::load_from_path(&file) {
-                return (Some(img), false);
-            }
-        }
-    }
-    if !live {
-        return (None, false);
-    }
-    (load_image(addr, &format!("/items/{id}/art"), id, cache), true)
-}
-
 /// Fetch an image from mediad (`path`) into the cache under `key` and decode it.
 fn load_image(addr: &str, path: &str, key: &str, cache: &Path) -> Option<Image> {
+    let file = fetch_image(addr, path, key, cache)?;
+    Image::load_from_path(&file)
+        .map_err(|e| tracing::warn!(file = %file.display(), error = ?e, "cannot decode an image"))
+        .ok()
+}
+
+/// Fetch an image from mediad (`path`) into the cache under `key`; returns its file.
+fn fetch_image(addr: &str, path: &str, key: &str, cache: &Path) -> Option<PathBuf> {
     let (status, ctype, body) = match get(addr, path) {
         Ok(r) => r,
         Err(e) => {
@@ -172,9 +161,7 @@ fn load_image(addr: &str, path: &str, key: &str, cache: &Path) -> Option<Image> 
         tracing::warn!(file = %file.display(), error = %e, "cannot cache an image");
         return None;
     }
-    Image::load_from_path(&file)
-        .map_err(|e| tracing::warn!(file = %file.display(), error = ?e, "cannot decode an image"))
-        .ok()
+    Some(file)
 }
 
 /// One season tab and its episodes, as mediad lists them.
@@ -326,8 +313,10 @@ fn launch(ui: &App, id: &str, inproc: bool, play: &str) {
             let _ = ui.hide();
         }
         PLAYING.store(true, std::sync::atomic::Ordering::SeqCst);
+        sound::release();
         let status = Command::new(play).arg(id).status();
         PLAYING.store(false, std::sync::atomic::Ordering::SeqCst);
+        sound::resume();
         match &status {
             Ok(s) if s.success() => tracing::info!(?status, "play returned"),
             _ => tracing::error!(?status, %id, "play failed"),
@@ -411,6 +400,10 @@ struct Rows {
     rows: Vec<RowData>,
     since: Instant,
     load: timing::Load,
+    /// Posters to decode once the rows are up (see `pictures`), and where they come from.
+    later: Vec<String>,
+    addr: String,
+    cache: PathBuf,
 }
 
 /// Tell the timing records that new content is set; the next frame that is drawn shows it.
@@ -427,7 +420,9 @@ fn load_rows(addr: &str, cache: &Path, live: bool, why: &str) -> Result<Rows, St
     let _ = std::fs::create_dir_all(cache);
     let listing = rows_json(addr, "/rows", cache, live)?;
     load.data += since.elapsed();
-    let mut out = Vec::new();
+    let mut out: Vec<(String, SharedString, Vec<TileData>)> = Vec::new();
+    // Posters not decoded yet, and whether their tile is on the screen at first.
+    let mut wanted: Vec<(String, bool)> = Vec::new();
     for info in listing["rows"].as_array().ok_or("no rows")? {
         if info["count"].as_u64().unwrap_or(0) == 0 {
             continue;
@@ -440,12 +435,19 @@ fn load_rows(addr: &str, cache: &Path, live: bool, why: &str) -> Result<Rows, St
         let mut tiles: Vec<TileData> = items
             .iter()
             .take(MAX_TILES)
-            .map(|it| {
+            .enumerate()
+            .map(|(col, it)| {
                 let tid = it["id"].as_str().unwrap_or_default();
                 let art = if it["kind"] == "group" {
                     Some(group_art(tid))
+                } else if it["art"].is_string() {
+                    let art = pictures::decoded(tid);
+                    if art.is_none() {
+                        wanted.push((tid.into(), pictures::at_first(out.len(), col)));
+                    }
+                    art
                 } else {
-                    it["art"].is_string().then(|| load_art(addr, tid, cache, live, &mut load)).flatten()
+                    None
                 };
                 tile_data(it, art)
             })
@@ -463,15 +465,29 @@ fn load_rows(addr: &str, cache: &Path, live: bool, why: &str) -> Result<Rows, St
             });
         }
         load.cards += tiles.len();
-        out.push(RowData {
-            id: id.into(),
-            label: info["label"].as_str().unwrap_or(id).into(),
-            col: 0,
-            tiles: ModelRc::new(VecModel::from(tiles)),
-        });
+        out.push((id.into(), info["label"].as_str().unwrap_or(id).into(), tiles));
     }
     load.rows = out.len();
-    Ok(Rows { rows: out, since, load })
+    // Each poster once: titles are in several rows. Those on the screen at first go first.
+    wanted.sort_by_key(|(_, first)| !first);
+    let mut known = std::collections::HashSet::new();
+    wanted.retain(|(id, _)| known.insert(id.clone()));
+    let first: Vec<String> = wanted.iter().filter(|(_, first)| *first).map(|(id, _)| id.clone()).collect();
+    let decoding = Instant::now();
+    load.art_from_disk = pictures::decode_now(cache, &first);
+    load.art = decoding.elapsed();
+    for tile in out.iter_mut().flat_map(|(_, _, tiles)| tiles).filter(|t| !t.has_art) {
+        if let Some(art) = pictures::decoded(&tile.id) {
+            tile.art = art;
+            tile.has_art = true;
+        }
+    }
+    let later = wanted.into_iter().map(|(id, _)| id).filter(|id| pictures::decoded(id).is_none()).collect();
+    let rows = out
+        .into_iter()
+        .map(|(id, label, tiles)| RowData { id: id.into(), label, col: 0, tiles: ModelRc::new(VecModel::from(tiles)) })
+        .collect();
+    Ok(Rows { rows, since, load, later, addr: addr.into(), cache: cache.into() })
 }
 
 /// The poster of a game group tile (`games:nes`, `games:year:1983`).
@@ -505,16 +521,72 @@ fn set_rows_keep_cols(ui: &App, mut loaded: Rows) {
     set_rows(ui, loaded);
 }
 
-/// Put loaded rows on the home screen and time them.
+/// Put loaded rows on the home screen, time them, and start on the posters they still miss.
 fn set_rows(ui: &App, loaded: Rows) {
-    ui.set_rows(ModelRc::new(VecModel::from(loaded.rows)));
-    shown_next_frame(ui, timing::Wait::Cards, loaded.since, loaded.load);
+    let Rows { rows, since, load, later, addr, cache } = loaded;
+    ui.set_rows(ModelRc::new(VecModel::from(rows)));
+    let (rows, live) = (load.rows, load.source == "mediad");
+    let (why, source, cards) = (load.why.clone(), load.source, later.len());
+    shown_next_frame(ui, timing::Wait::Cards, since, load);
+    let (ready_ui, end_ui) = (ui.as_weak(), ui.as_weak());
+    let begun = Instant::now();
+    let into = cache.clone();
+    pictures::decode_later(
+        cache,
+        later,
+        // Rows from the cache alone download nothing; the live ones that follow do.
+        move |id| live.then(|| fetch_image(&addr, &format!("/items/{id}/art"), id, &into)).flatten(),
+        move |id, pixels| {
+            let _ = ready_ui.upgrade_in_event_loop(move |ui| show_picture(&ui, &id, pixels));
+        },
+        move |t| {
+            let load = timing::Load {
+                why, source, rows, cards,
+                art: begun.elapsed(),
+                art_from_disk: t.from_disk,
+                art_fetched: t.fetched,
+                art_missing: t.missing,
+                ..Default::default()
+            };
+            let _ = end_ui.upgrade_in_event_loop(move |ui| shown_next_frame(&ui, timing::Wait::Pictures, since, load));
+        },
+    );
+}
+
+/// Give a poster that has just been decoded to every home tile that waits for it.
+fn show_picture(ui: &App, id: &str, pixels: pictures::Pixels) {
+    let art = pictures::keep(id, pixels);
+    for row in ui.get_rows().iter() {
+        for (i, mut tile) in row.tiles.iter().enumerate() {
+            if tile.id == id && !tile.has_art {
+                tile.art = art.clone();
+                tile.has_art = true;
+                row.tiles.set_row_data(i, tile);
+            }
+        }
+    }
 }
 
 /// The raw row listing, to tell whether the library changed without fetching every row.
 fn listing_sig(addr: &str) -> Option<String> {
     let (status, _, body) = get(addr, "/rows").ok()?;
     (status == 200).then(|| String::from_utf8_lossy(&body).into_owned())
+}
+
+/// Whether mediad's row listing (see `listing_sig`) has any titles.
+fn has_titles(listing: &str) -> bool {
+    serde_json::from_str::<Value>(listing)
+        .is_ok_and(|v| v["rows"].as_array().is_some_and(|r| r.iter().any(|r| r["count"].as_u64().unwrap_or(0) > 0)))
+}
+
+/// Whether titles can be opened and played; if not, says why in the top bar.
+fn library_ready(ui: &App) -> bool {
+    let ready = ui.get_library_state() == library::State::Ready as i32;
+    if !ready {
+        tracing::info!("a title was chosen before the library was ready");
+        ui.invoke_say("Your library is not ready yet. Try again in a moment.".into());
+    }
+    ready
 }
 
 fn state_dir() -> PathBuf {
@@ -725,77 +797,6 @@ fn ask_power(cmd: &str, action: &str, limit: Duration) -> Result<String, String>
             Err(e) => return Err(format!("cannot wait for {cmd}: {e}")),
         }
     }
-}
-
-const TICK_RATE: u32 = 44_100;
-
-/// A 30 ms decaying 1.8 kHz blip as 16-bit mono samples, so there is no sound asset to ship.
-fn tick_samples() -> Vec<i16> {
-    let n = TICK_RATE as usize * 30 / 1000;
-    (0..n)
-        .map(|i| {
-            let t = i as f32 / TICK_RATE as f32;
-            let s = (t * 1800.0 * std::f32::consts::TAU).sin() * (-t * 150.0).exp() * 0.2;
-            (s * i16::MAX as f32) as i16
-        })
-        .collect()
-}
-
-fn open_tick_pcm(device: &str) -> Result<alsa::PCM, alsa::Error> {
-    use alsa::pcm::{Access, Format, HwParams};
-    let pcm = alsa::PCM::new(device, alsa::Direction::Playback, false)?;
-    {
-        let hw = HwParams::any(&pcm)?;
-        hw.set_channels(1)?;
-        hw.set_rate(TICK_RATE, alsa::ValueOr::Nearest)?;
-        hw.set_format(Format::s16())?;
-        hw.set_access(Access::RWInterleaved)?;
-        pcm.hw_params(&hw)?;
-    }
-    Ok(pcm)
-}
-
-/// Plays the tick straight to ALSA (`UI_TICK_DEVICE`, default "default") from a thread that owns
-/// the PCM. A tick that arrives while the previous one is still playing is dropped, so holding a
-/// direction cannot pile them up. `UI_TICK=off` silences it.
-fn tick_player() -> Option<impl FnMut()> {
-    if env_or("UI_TICK", "on") == "off" {
-        return None;
-    }
-    let device = env_or("UI_TICK_DEVICE", "default");
-    let samples = tick_samples();
-    let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
-    std::thread::spawn(move || {
-        let mut pcm: Option<alsa::PCM> = None;
-        let mut warned = false;
-        for () in rx {
-            if playing() {
-                continue;
-            }
-            if pcm.is_none() {
-                match open_tick_pcm(&device) {
-                    Ok(p) => pcm = Some(p),
-                    Err(e) => {
-                        if !std::mem::replace(&mut warned, true) {
-                            tracing::warn!(%device, error = %e, "cannot open the sound device for the tick");
-                        }
-                        continue;
-                    }
-                }
-            }
-            let Some(p) = pcm.as_ref() else { continue };
-            let played = p.io_i16().and_then(|io| io.writei(&samples)).and_then(|_| p.drain());
-            if let Err(e) = played {
-                let _ = p.try_recover(e, true);
-            }
-            // Closed after every tick: "default" is the TV's HDMI device itself, which only one
-            // client can open, so holding it would lock the player out of its audio.
-            pcm = None;
-        }
-    });
-    Some(move || {
-        let _ = tx.try_send(());
-    })
 }
 
 /// Put a Bluetooth snapshot on the Controllers page. Runs on the UI thread.
@@ -1061,7 +1062,7 @@ fn game_menu() -> Result<(), slint::PlatformError> {
         CODE.store(EXIT_GAME, std::sync::atomic::Ordering::SeqCst);
         let _ = slint::quit_event_loop();
     });
-    if let Some(mut tick) = tick_player() {
+    if let Some(mut tick) = sound::tick_player(false) {
         ui.on_moved(move || tick());
     }
     let (nav_ui, button_ui) = (ui.as_weak(), ui.as_weak());
@@ -1159,68 +1160,78 @@ fn main() -> Result<(), slint::PlatformError> {
             Err(e) => tracing::error!(%unit, error = %e, "cannot run {cmd} to start the upgrade"),
         }
     });
-    // mediad may still be starting (or rescanning); show an empty UI rather than dying.
-    // The rows of the last run are on disk: paint those at once (no network, no downloads) so the
-    // screen is never blank while mediad answers, then replace them with the live ones.
-    let cached = load_rows(&mediad, &cache, false, "start").ok().filter(|r| !r.rows.is_empty());
-    let from_cache = cached.is_some();
-    let rows = cached.unwrap_or_else(|| {
-        load_rows(&mediad, &cache, true, "start").unwrap_or_else(|e| {
-            tracing::error!(error = %e, "cannot load rows");
-            Rows { rows: Vec::new(), since: Instant::now(), load: timing::Load { why: "start".into(), source: "mediad", ..Default::default() } }
-        })
+    // The library may come up after the UI (see `library`). The rows of the last run are on disk:
+    // paint those at once (no network, no downloads), then replace them with the live ones. Without
+    // them the first frame says that the library is loading.
+    let rows = load_rows(&mediad, &cache, false, "start").unwrap_or_else(|e| {
+        tracing::info!(error = %e, "no rows from the last run");
+        Rows {
+            rows: Vec::new(),
+            since: Instant::now(),
+            load: timing::Load { why: "start".into(), source: "cache", ..Default::default() },
+            later: Vec::new(),
+            addr: mediad.clone(),
+            cache: cache.clone(),
+        }
     });
-    tracing::info!(rows = rows.rows.len(), from_cache, "rows loaded");
+    tracing::info!(rows = rows.rows.len(), from_cache = !rows.rows.is_empty(), "rows loaded");
     set_rows(&ui, rows);
     let (r, c) = restore_focus();
     ui.set_sel_row(r.max(0));
     ui.set_sel_col(c.max(0));
-    let first_refresh = slint::Timer::default();
-    if from_cache {
-        let (weak, mediad, cache) = (ui.as_weak(), mediad.clone(), cache.clone());
-        first_refresh.start(slint::TimerMode::SingleShot, Duration::from_millis(300), move || {
-            let Some(ui) = weak.upgrade() else { return };
-            match load_rows(&mediad, &cache, true, "start") {
-                Ok(rows) => {
-                    tracing::info!(rows = rows.rows.len(), "rows refreshed from mediad");
-                    set_rows_keep_cols(&ui, rows);
-                    let last = ui.get_rows().row_count() as i32 - 1;
-                    ui.set_sel_row(ui.get_sel_row().min(last));
-                }
-                Err(e) => tracing::warn!(error = %e, "cannot refresh the cached rows"),
-            }
-        });
-    }
 
-    // mediad scans in the background (a NAS library takes a while the first time, and new
-    // downloads arrive later), so keep checking: when its row listing changes, reload the rows.
-    let seen = std::rc::Rc::new(std::cell::RefCell::new(listing_sig(&mediad).unwrap_or_default()));
-    let refresh = slint::Timer::default();
+    // Watch mediad: often until it lists titles, then now and then, as it scans in the background and
+    // new downloads arrive later. When its row listing changes, reload the rows.
+    ui.set_library_state(library::State::Loading as i32);
+    let watch = slint::Timer::default();
     {
         let (weak, mediad, cache) = (ui.as_weak(), mediad.clone(), cache.clone());
-        refresh.start(slint::TimerMode::Repeated, Duration::from_secs(10), move || {
+        let mut library = library::Library::new(Instant::now());
+        let mut state = library::State::Loading;
+        let mut shown: Option<String> = None;
+        let mut next = Instant::now();
+        watch.start(slint::TimerMode::Repeated, Duration::from_millis(250), move || {
             let Some(ui) = weak.upgrade() else { return };
-            let Some(sig) = listing_sig(&mediad) else { return };
-            if sig == *seen.borrow() {
+            if Instant::now() < next {
                 return;
             }
-            match load_rows(&mediad, &cache, true, "library changed") {
-                Ok(rows) => {
-                    tracing::info!(rows = rows.rows.len(), "rows refreshed");
-                    set_rows_keep_cols(&ui, rows);
-                    let last = ui.get_rows().row_count() as i32 - 1;
-                    ui.set_sel_row(ui.get_sel_row().min(last));
-                    if let Some(r) = ui.get_rows().row_data(ui.get_sel_row().max(0) as usize) {
-                        ui.set_sel_col(ui.get_sel_col().min(r.tiles.row_count() as i32 - 1).max(0));
+            let listing = listing_sig(&mediad);
+            let mut now = library.seen(listing.as_deref().map(has_titles), Instant::now());
+            // Rows from the last run stay up until mediad has some to replace them with.
+            if now == library::State::Ready && listing != shown {
+                let why = if shown.is_none() { "start" } else { "library changed" };
+                match load_rows(&mediad, &cache, true, why) {
+                    Ok(rows) => {
+                        tracing::info!(rows = rows.rows.len(), why, "rows refreshed from mediad");
+                        set_rows_keep_cols(&ui, rows);
+                        let last = ui.get_rows().row_count() as i32 - 1;
+                        ui.set_sel_row(ui.get_sel_row().min(last));
+                        if let Some(r) = ui.get_rows().row_data(ui.get_sel_row().max(0) as usize) {
+                            ui.set_sel_col(ui.get_sel_col().min(r.tiles.row_count() as i32 - 1).max(0));
+                        }
+                        shown = listing;
                     }
-                    *seen.borrow_mut() = sig;
+                    Err(e) => {
+                        tracing::warn!(error = %e, "cannot refresh rows");
+                        if shown.is_none() {
+                            now = library::State::Loading;
+                        }
+                    }
                 }
-                Err(e) => tracing::warn!(error = %e, "cannot refresh rows"),
             }
+            if now != state {
+                match now {
+                    library::State::Unreachable => tracing::warn!("library: mediad does not answer; is the NAS mounted?"),
+                    _ => tracing::info!(state = ?now, "library state changed"),
+                }
+                state = now;
+            }
+            ui.set_library_state(now as i32);
+            next = Instant::now() + library::Library::next_look(now);
         });
     }
 
-    if let Some(mut tick) = tick_player() {
+    if let Some(mut tick) = sound::tick_player(true) {
         ui.on_moved(move || tick());
     }
     ui.on_config(|| tracing::info!(version = env!("CARGO_PKG_VERSION"), "settings opened"));
@@ -1374,6 +1385,9 @@ fn main() -> Result<(), slint::PlatformError> {
                 tracing::warn!(index = i, "play pressed on an episode that is not in the list");
                 return;
             };
+            if !library_ready(&ui) {
+                return;
+            }
             tracing::info!(episode = %ep.id, title = %ep.title, "episode chosen");
             if let Some(d) = page.borrow().as_ref() {
                 remember_page(&d.id, ui.get_sel_season(), i);
@@ -1405,6 +1419,9 @@ fn main() -> Result<(), slint::PlatformError> {
                 tracing::warn!(row, col, "activate on a tile that does not exist");
                 return;
             };
+            if !library_ready(&ui) {
+                return;
+            }
             if matches!(tile.kind.as_str(), "all" | "group") {
                 // "Show all" lists the whole row; a game group lists its games.
                 let label = if tile.kind == "group" {
@@ -1424,6 +1441,9 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_all_activate(move |i| {
             let Some(ui) = weak.upgrade() else { return };
             let Some(tile) = ui.get_all_items().row_data(i as usize) else { return };
+            if !library_ready(&ui) {
+                return;
+            }
             tracing::info!(id = %tile.id, kind = %tile.kind, title = %tile.title, "tile chosen from the full list");
             ui.set_all_open(false);
             choose(&ui, &tile);
@@ -1467,6 +1487,9 @@ fn main() -> Result<(), slint::PlatformError> {
                     applog::debug!("menu pressed but nothing is menuable here");
                     return;
                 };
+                if !library_ready(&ui) {
+                    return;
+                }
                 let season_q = season.map(|s| format!("&season={s}")).unwrap_or_default();
                 let watched = get_json(&mediad, &format!("/items/{id}/watched{season_q}"))
                     .and_then(|v| v["watched"].as_bool().ok_or_else(|| "no watched field".to_string()))

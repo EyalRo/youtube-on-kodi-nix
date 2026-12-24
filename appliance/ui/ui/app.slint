@@ -287,6 +287,9 @@ export component App inherits Window {
     in-out property <bool> loading: false;
     // Under the spinner: what the box is doing ("Rebooting…" while it goes down).
     in-out property <string> loading-text;
+    // The library (src/library.rs): 0 ready, 1 loading, 2 not reachable for a while. Until it is ready
+    // the home screen says so and the titles on it, from the last run, cannot be opened.
+    in property <int> library-state: 0;
     property <int> spin: 0;
 
     background: #0e1318;
@@ -585,6 +588,30 @@ export component App inherits Window {
             vertical-alignment: center;
             height: parent.height;
         }
+        // The titles on the screen are from the last run: say that the library is still on its way.
+        if library-state != 0 && rows.length > 0 && notice == "": Rectangle {
+            x: 330px;
+            y: 0;
+            width: 900px;
+            height: parent.height;
+            for i in 8: Rectangle {
+                width: 5px;
+                height: 5px;
+                border-radius: 2.5px;
+                x: 14px - 2.5px + 11px * cos(45deg * i);
+                y: 40px - 2.5px + 11px * sin(45deg * i);
+                background: #aab4bd;
+                opacity: 1.0 - mod(spin - i + 8, 8) * 0.12;
+            }
+            Text {
+                x: 40px;
+                height: parent.height;
+                vertical-alignment: center;
+                text: library-state == 1 ? "Loading your library…" : "Can't reach your library. Is the NAS on? Still trying…";
+                font-size: 22px;
+                color: library-state == 1 ? #aab4bd : #ffd54a;
+            }
+        }
         HorizontalLayout {
             x: root.width - 212px - 60px;
             y: 10px;
@@ -813,6 +840,41 @@ export component App inherits Window {
             }
         }
     }
+    }
+
+    // Nothing to show yet: no titles from the last run, and the library is not there.
+    if library-state != 0 && rows.length == 0 && !detail: Rectangle {
+        x: 0;
+        y: 80px;
+        width: root.width;
+        height: root.height - 80px;
+            for i in 8: Rectangle {
+                width: 20px;
+                height: 20px;
+                border-radius: 10px;
+                x: root.width / 2 - 10px + 44px * cos(45deg * i);
+                y: root.height / 2 - 80px - 10px + 44px * sin(45deg * i);
+                background: white;
+                opacity: 1.0 - mod(spin - i + 8, 8) * 0.12;
+            }
+        Text {
+            x: 0;
+            y: root.height / 2 + 20px;
+            width: root.width;
+            text: library-state == 1 ? "Loading your library…" : "Can't reach your library";
+            font-size: 34px;
+            color: #aab4bd;
+            horizontal-alignment: center;
+        }
+        if library-state == 2: Text {
+            x: 0;
+            y: root.height / 2 + 74px;
+            width: root.width;
+            text: "Check that the NAS is on. Your titles appear here as soon as it answers.";
+            font-size: 24px;
+            color: #7d8892;
+            horizontal-alignment: center;
+        }
     }
 
     // Show all: every item of one row as a list. Only the rows near the selection are built.
@@ -1204,7 +1266,7 @@ export component App inherits Window {
     }
 
     spin-timer := Timer {
-        running: loading;
+        running: loading || library-state != 0;
         interval: 90ms;
         triggered => { spin = mod(spin + 1, 8); }
     }

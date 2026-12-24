@@ -223,7 +223,8 @@ in
     systemd.services.appliance-ui = mkIf (cfg.display == "drm") {
       description = "Appliance UI (DRM/KMS)";
       wantedBy = [ "multi-user.target" ];
-      after = [ "systemd-user-sessions.service" "mediad.service" "sound.target" ] ++ lib.optional cfg.bootSplash "plymouth-start.service";
+      # Not after mediad: it waits for the NAS, and the UI shows the last run's titles meanwhile.
+      after = [ "systemd-user-sessions.service" "sound.target" ] ++ lib.optional cfg.bootSplash "plymouth-start.service";
       wants = [ "mediad.service" ];
       conflicts = [ "getty@tty1.service" ];
       path = [ backend.package cfg.package cfg.retroarch pkgs.mpv pkgs.alsa-utils ];
@@ -272,7 +273,9 @@ in
       };
     };
     systemd.services."cage-tty1" = mkIf (cfg.display == "cage") {
-      after = [ "mediad.service" "sound.target" ];
+      # Not after mediad: it waits for the NAS, and so for the network. The UI does not need it to
+      # start: it shows the titles of the last run and says that the library is loading.
+      after = [ "sound.target" ];
       wants = [ "mediad.service" ];
       path = [ backend.package cfg.package cfg.retroarch pkgs.mpv pkgs.alsa-utils ];
       serviceConfig = {

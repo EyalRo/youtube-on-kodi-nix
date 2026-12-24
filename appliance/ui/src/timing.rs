@@ -18,6 +18,8 @@ pub enum Wait {
     CardsReady,
     /// One (re)load of the home rows, until they are on the screen.
     Cards,
+    /// The same (re)load until the last poster is there; those off the screen are decoded after the rows are up.
+    Pictures,
     /// Choosing a show or channel until its page is on the screen.
     Page,
     /// Changing the season tab until its episodes are on the screen.
@@ -32,6 +34,7 @@ impl Wait {
             Wait::FirstScreen => "first_screen",
             Wait::CardsReady => "cards_ready",
             Wait::Cards => "cards",
+            Wait::Pictures => "pictures",
             Wait::Page => "page",
             Wait::Season => "season",
             Wait::FullList => "full_list",
@@ -41,7 +44,7 @@ impl Wait {
     fn budget(self) -> Duration {
         Duration::from_millis(match self {
             Wait::FirstScreen => 3_000,
-            Wait::CardsReady => 8_000,
+            Wait::CardsReady | Wait::Pictures => 8_000,
             Wait::Cards => 3_000,
             Wait::Page => 1_500,
             Wait::Season | Wait::FullList => 1_000,

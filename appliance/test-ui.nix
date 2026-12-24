@@ -72,7 +72,7 @@ pkgs.testers.runNixOSTest {
         assert os.path.getsize(os.path.join(machine.out_dir, "ui-1-initial.png")) > 20000
 
     with subtest("directions move the focus"):
-        for k in ["right", "right", "down"]:
+        for k in ["down", "right", "right"]:  # each row keeps its own column
             machine.send_key(k)
             machine.sleep(1)
         machine.sleep(1)
@@ -155,7 +155,7 @@ pkgs.testers.runNixOSTest {
         machine.wait_until_succeeds("journalctl -u ui.service --no-pager -o cat | grep -q 'settings opened'", timeout=30)
         machine.sleep(1)
         machine.screenshot("ui-8-settings")
-        assert "\"version\":\"0.7.1\"" in ui_log(), ui_log()
+        assert "\"version\":\"0.8.0\"" in ui_log(), ui_log()
 
     with subtest("a restarted UI paints from the cached rows, and the splash covers the console"):
         ui_unit("exit")

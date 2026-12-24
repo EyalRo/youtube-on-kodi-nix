@@ -39,6 +39,19 @@ pkgs.testers.runNixOSTest {
     def ui_log():
         return machine.succeed("journalctl -u ui.service --no-pager -o cat")
 
+    def start_ui():
+        machine.succeed(
+            "systemd-run --unit=ui --collect"
+            " -E HOME=/root -E XDG_RUNTIME_DIR=/run/user-ui -E LIBSEAT_BACKEND=builtin"
+            " -E LIBGL_ALWAYS_SOFTWARE=1 -E MESA_LOADER_DRIVER_OVERRIDE=llvmpipe -E WLR_RENDERER=pixman -E WLR_NO_HARDWARE_CURSORS=1"
+            " -E SLINT_BACKEND=winit -E SLINT_SCALE_FACTOR=1"
+            " -E UI_HANDOFF=child -E UI_PLAY=play -E PLAYER_WAYLAND=1"
+            " -E PLAYER_MPV_ARGS='--vo=gpu --profile=fast --ao=null --hwdec=no' -E PLAYER_AUDIO_DEVICE=alsa/default"
+            ${pkgs.lib.optionalString (retroarch != null) ''" -E PLAYER_RETROARCH=${retroarch}/bin/retroarch -E PLAYER_CORE_DIR=${retroarch}/lib/retroarch/cores"''}
+            " -E PATH=/run/current-system/sw/bin"
+            " sh -c 'mkdir -p /run/user-ui && chmod 700 /run/user-ui && exec cage -s -- appliance-ui'"
+        )
+
     def shown(name, why):
         # The picture must reach the screen: a black frame compresses to a few hundred bytes.
         # Software GL needs a few seconds for its first frame, so look again for up to 30 s.
@@ -59,17 +72,7 @@ pkgs.testers.runNixOSTest {
     with subtest("cage starts and the UI draws as a Wayland client"):
         # A page and focus saved before a reboot must not survive a fresh start in cage mode.
         machine.succeed("mkdir -p /tmp/appliance-ui && echo '2 1' > /tmp/appliance-ui/focus && echo 'c-stale 0 0' > /tmp/appliance-ui/detail")
-        machine.succeed(
-            "systemd-run --unit=ui --collect"
-            " -E HOME=/root -E XDG_RUNTIME_DIR=/run/user-ui -E LIBSEAT_BACKEND=builtin"
-            " -E LIBGL_ALWAYS_SOFTWARE=1 -E MESA_LOADER_DRIVER_OVERRIDE=llvmpipe -E WLR_RENDERER=pixman -E WLR_NO_HARDWARE_CURSORS=1"
-            " -E SLINT_BACKEND=winit -E SLINT_SCALE_FACTOR=1"
-            " -E UI_HANDOFF=child -E UI_PLAY=play -E PLAYER_WAYLAND=1"
-            " -E PLAYER_MPV_ARGS='--vo=gpu --profile=fast --ao=null --hwdec=no' -E PLAYER_AUDIO_DEVICE=alsa/default"
-            ${pkgs.lib.optionalString (retroarch != null) ''" -E PLAYER_RETROARCH=${retroarch}/bin/retroarch -E PLAYER_CORE_DIR=${retroarch}/lib/retroarch/cores"''}
-            " -E PATH=/run/current-system/sw/bin"
-            " sh -c 'mkdir -p /run/user-ui && chmod 700 /run/user-ui && exec cage -s -- appliance-ui'"
-        )
+        start_ui()
         machine.wait_until_succeeds("journalctl -u ui.service --no-pager -o cat | grep -q 'rows loaded'", timeout=90)
         machine.succeed("test ! -e /tmp/appliance-ui/detail && test ! -e /tmp/appliance-ui/focus")
         assert "page opened" not in ui_log(), ui_log()
@@ -77,13 +80,19 @@ pkgs.testers.runNixOSTest {
         machine.screenshot("cage-1-ui")
         assert os.path.getsize(os.path.join(machine.out_dir, "cage-1-ui.png")) > 20000
         # The load times are measured to the frame that shows the cards.
-        for wait in ["first_screen", "cards_ready", "cards"]:
+        for wait in ["first_screen", "cards_ready", "cards", "pictures"]:
             assert f'"timing":"{wait}"' in ui_log(), ui_log()
 
     with subtest("keys reach the UI through cage"):
         for k in ["right", "down"]:
             machine.send_key(k)
             machine.sleep(1)
+
+    def sound_state():
+        return machine.succeed("cat /proc/asound/card0/pcm0p/sub0/status").strip().splitlines()[0]
+
+    with subtest("the UI keeps the sound device open, so the first tick is not lost"):
+        assert sound_state() == "state: RUNNING", sound_state() + ui_log()
 
     pid_before = machine.succeed("pgrep -f '^/run/current-system/sw/bin/appliance-ui$'").strip()
 
@@ -93,6 +102,8 @@ pkgs.testers.runNixOSTest {
         machine.wait_until_succeeds("pgrep -x play", timeout=30)
         machine.sleep(3)
         shown("cage-2-playing", "playing frame is blank")
+        # The UI let go of the sound device (the test player uses none, so nobody has it now).
+        assert sound_state() == "closed", sound_state() + ui_log()
         # The 30 s clip must still be playing: the player did not die at start.
         machine.succeed("pgrep -x play")
         assert machine.succeed("pgrep -f '^/run/current-system/sw/bin/appliance-ui$'").strip() == pid_before
@@ -102,6 +113,7 @@ pkgs.testers.runNixOSTest {
         machine.wait_until_succeeds("journalctl -u ui.service --no-pager -o cat | grep -q 'play returned'", timeout=60)
         machine.sleep(3)
         machine.screenshot("cage-3-back")
+        assert sound_state() == "state: RUNNING", sound_state() + ui_log()
         assert machine.succeed("pgrep -f '^/run/current-system/sw/bin/appliance-ui$'").strip() == pid_before
         assert "mpv exited" in ui_log(), ui_log()
         assert ui_log().count("rows loaded") == 1, ui_log()
@@ -148,5 +160,48 @@ pkgs.testers.runNixOSTest {
         assert machine.succeed("pgrep -f '^/run/current-system/sw/bin/appliance-ui$'").strip() == pid_before
         assert ui_log().count("rows loaded") == 1, ui_log()
     ''}
+
+    # At boot the UI is up before the NAS is mounted, and mediad starts only after that.
+    def chosen_too_early():
+        return ui_log().count("a title was chosen before the library was ready")
+
+    with subtest("without the library and without earlier titles, the UI says it is loading"):
+        machine.succeed("systemctl stop ui.service mediad.service; rm -rf /tmp/appliance-ui")
+        machine.succeed("journalctl --rotate && journalctl --vacuum-time=1s")
+        start_ui()
+        machine.wait_until_succeeds("journalctl -u ui.service --no-pager -o cat | grep -q '\"timing\":\"first_screen\"'", timeout=90)
+        machine.sleep(3)
+        machine.screenshot("cage-6-loading-empty")
+        assert "rows refreshed from mediad" not in ui_log(), ui_log()
+
+    with subtest("the titles appear by themselves once the library is there"):
+        machine.succeed("systemctl start mediad.service")
+        machine.wait_until_succeeds("journalctl -u ui.service --no-pager -o cat | grep -q 'rows refreshed from mediad'", timeout=15)
+        machine.wait_until_succeeds("journalctl -u ui.service --no-pager -o cat | grep -q '\"timing\":\"pictures\"'", timeout=30)
+        machine.sleep(2)
+        machine.screenshot("cage-7-loaded")
+
+    with subtest("titles of the last run are shown but not played while the library is away"):
+        machine.succeed("systemctl stop ui.service mediad.service")
+        machine.succeed("journalctl --rotate && journalctl --vacuum-time=1s")
+        start_ui()
+        machine.wait_until_succeeds("journalctl -u ui.service --no-pager -o cat | grep -q '\"timing\":\"first_screen\"'", timeout=90)
+        assert '"from_cache":true' in ui_log(), ui_log()
+        machine.sleep(3)
+        machine.screenshot("cage-8-loading-cached")
+        machine.send_key("ret")
+        machine.sleep(2)
+        machine.screenshot("cage-9-not-ready")
+        assert chosen_too_early() == 1, ui_log()
+        assert "handing the display to play" not in ui_log(), ui_log()
+        # Much later it says that something is wrong, and it recovers without a restart.
+        machine.wait_until_succeeds("journalctl -u ui.service --no-pager -o cat | grep -q 'is the NAS mounted'", timeout=60)
+        machine.sleep(1)
+        machine.screenshot("cage-10-unreachable")
+        machine.succeed("systemctl start mediad.service")
+        machine.wait_until_succeeds("journalctl -u ui.service --no-pager -o cat | grep -q 'rows refreshed from mediad'", timeout=15)
+        machine.sleep(1)
+        machine.send_key("ret")
+        machine.wait_until_succeeds("journalctl -u ui.service --no-pager -o cat | grep -q 'handing the display to play'", timeout=30)
   '';
 }

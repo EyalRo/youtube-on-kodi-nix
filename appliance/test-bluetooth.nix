@@ -91,6 +91,8 @@ pkgs.testers.runNixOSTest {
         key("ret")    # settings
         wait_ui("settings opened")
         shot("bt-0-settings")
+        key("down")   # past the library and update entries
+        key("down")
         key("ret")    # Controllers
         wait_ui("controllers page opened")
         wait_fake("Powered True")
@@ -143,8 +145,8 @@ pkgs.testers.runNixOSTest {
 
     with subtest("a game controller that connects later drives the UI: hat, stick and buttons"):
         opened, closed = count("controllers page opened"), count("controllers page closed")
-        # D-pad hat up reaches the top bar; A selects Settings; A selects Controllers.
-        pad("hat:y:-1", "hat:y:0", "btn:south:1", "btn:south:0", "btn:south:1", "btn:south:0")
+        # D-pad hat up reaches the top bar; A opens Settings; down twice and A opens Controllers.
+        pad("hat:y:-1", "hat:y:0", "btn:south:1", "btn:south:0", "hat:y:1", "hat:y:0", "hat:y:1", "hat:y:0", "btn:south:1", "btn:south:0")
         wait_ui("watching an input device")
         assert '"gamepad":true' in ui_log(), ui_log()
         machine.wait_until_succeeds(f"test $(journalctl -u ui.service --no-pager -o cat | grep -cF 'controllers page opened') -gt {opened}", timeout=30)
