@@ -275,6 +275,13 @@ export component App inherits Window {
     in-out property <int> bar-sel: 0;
     property <int> armed: -1;
     property <string> notice;
+    // Show a short notice in the top bar.
+    public function say(text: string) { notice = text; notice-timer.running = true; }
+    // Load times (src/timing.rs): the last item of the window asks for its colour whenever
+    // `frame-mark` has changed and a frame is being drawn, which is when new content is on its way
+    // to the screen.
+    in property <int> frame-mark;
+    pure callback frame-drawn(int) -> color;
     // True from choosing a video until the display is handed over: a full-screen spinner that
     // swallows the remote.
     in-out property <bool> loading: false;
@@ -385,8 +392,7 @@ export component App inherits Window {
                 if (set-sel == 0) {
                     settings-open = false;
                     sync();
-                    notice = "Checking for new videos…";
-                    notice-timer.running = true;
+                    say("Checking for new videos…");
                 }
                 else if (set-sel == 1) {
                     if (pending != "") {
@@ -939,7 +945,7 @@ export component App inherits Window {
                 width: 496px;
                 text: check-msg != "" ? check-msg
                     : upgrade-state == "running" ? "Installing: this takes a few minutes"
-                    : upgrade-state == "failed" ? "The install failed" : "";
+                    : upgrade-state == "failed" ? "Installing " + available + " failed" : "";
                 font-size: 20px;
                 color: upgrade-state == "failed" && check-msg == "" ? #e50914 : #aab4bd;
             }
@@ -1227,6 +1233,15 @@ export component App inherits Window {
             color: #aab4bd;
             horizontal-alignment: center;
         }
+    }
+
+    // Must stay the last item: it is drawn after everything else (see `frame-drawn`).
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: 1px;
+        height: 1px;
+        background: frame-drawn(frame-mark);
     }
 }
 

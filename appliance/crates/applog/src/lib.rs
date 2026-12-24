@@ -8,8 +8,13 @@
 //! field queryable in VictoriaLogs — which the journald-upload path (`/insert/journald`) does
 //! not parse.
 //!
+//! Both outputs share one level filter, so what the journal leaves out is not shipped either
+//! (a dependency's trace events once flooded the log server and held up the UI's reboot).
+//!
 //! Shipping is strictly best-effort: events are handed to an unbounded channel drained by a
-//! background thread, and a failed push is dropped. Logging must never block or crash the app.
+//! background thread, which sends everything that is waiting in one request; a failed push is
+//! dropped. Each record carries the time it was logged (`_time`), not the time it arrived.
+//! Logging must never block or crash the app.
 //! Call [`flush`] before a oneshot process exits, and [`sync_ship`] for an event that must land
 //! before shutdown (the UI's power events).
 //!
@@ -23,12 +28,14 @@ use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::{Map, Value};
 use tracing::field::{Field, Visit};
 use tracing::{Event, Level, Subscriber};
+use tracing_subscriber::fmt::format::Writer;
+use tracing_subscriber::fmt::time::{FormatTime, SystemTime};
 use tracing_subscriber::layer::{Context, Layer};
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -66,6 +73,10 @@ pub const DEBUG_BUILD: bool = cfg!(appliance_debug);
 /// The common stream-field names and the message field VictoriaLogs extracts.
 const STREAM_FIELDS: &str = "service,host";
 const MSG_FIELD: &str = "_msg";
+/// VictoriaLogs takes the record's time from this field; without it, the arrival time counts.
+const TIME_FIELD: &str = "_time";
+/// The most events sent in one request.
+const BATCH: usize = 500;
 
 /// One item on the shipping channel: either a ready jsonline body, or a flush barrier whose
 /// sender is signalled once the queue ahead of it has been drained.
@@ -75,7 +86,10 @@ enum Item {
 }
 
 /// The VictoriaLogs endpoint (`VLOGS=host:port`) and the shipping channel, set once by `init`.
-static SHIP: Mutex<Option<Ship>> = Mutex::new(None);
+///
+/// Never a lock that is held across a push: the drain thread is pushing nearly all the time when
+/// events come in fast, and `sync_ship` would wait for it for minutes.
+static SHIP: OnceLock<Ship> = OnceLock::new();
 /// The sender used by `flush`.
 static SENDER: Mutex<Option<Sender<Item>>> = Mutex::new(None);
 /// The first `init` wins; later calls are ignored.
@@ -157,6 +171,7 @@ impl<S: Subscriber> Layer<S> for VlLayer {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
+        fields.insert(TIME_FIELD.into(), Value::from(now()));
         fields.insert("level".into(), Value::from(level_name(event.metadata().level()).to_string()));
         fields.insert("target".into(), Value::from(event.metadata().target().to_string()));
         fields.insert(MSG_FIELD.into(), Value::from(message));
@@ -188,10 +203,7 @@ pub fn init_with_default(service: &str, filter_var: &str, default: &str) {
     let filter = EnvFilter::try_from_env(filter_var).unwrap_or_else(|_| EnvFilter::new(default));
     // JSON to the journal (as before): the journald.upload path and the MCP records tool read
     // `service`/`host`/`unit` from journald metadata plus the JSON message.
-    let fmt_layer = tracing_subscriber::fmt::layer()
-        .json()
-        .with_current_span(false)
-        .with_filter(filter);
+    let fmt_layer = tracing_subscriber::fmt::layer().json().with_current_span(false);
 
     let service = service.to_string();
     let host = hostname();
@@ -201,13 +213,10 @@ pub fn init_with_default(service: &str, filter_var: &str, default: &str) {
         match vlogs.to_socket_addrs().ok().and_then(|mut a| a.next()) {
             Some(addr) => {
                 *SENDER.lock().unwrap() = Some(tx.clone());
-                *SHIP.lock().unwrap() = Some(Ship {
-                    addr,
-                    host_header: vlogs,
-                });
+                let ship = SHIP.get_or_init(|| Ship { addr, host_header: vlogs });
                 let _ = std::thread::Builder::new()
                     .name("applog-vlogs".into())
-                    .spawn(move || drain(rx));
+                    .spawn(move || drain(rx, ship));
             }
             None => {
                 // Unresolvable: fall back to journal-only, but keep the layer inert.
@@ -219,7 +228,9 @@ pub fn init_with_default(service: &str, filter_var: &str, default: &str) {
         host,
         tx,
     };
-    let sub = Registry::default().with(fmt_layer).with(vl);
+    // The filter goes on the registry, not on one layer: it applies to both outputs, and events it
+    // turns off cost nothing.
+    let sub = Registry::default().with(filter).with(fmt_layer).with(vl);
     let _ = sub.try_init();
 }
 
@@ -240,9 +251,10 @@ pub fn flush() {
 
 /// Synchronously push one flat record to VictoriaLogs and wait for the server to accept it.
 /// Used for events that must land even across shutdown (the UI's power events). No-op when
-/// `VLOGS` is unset.
+/// `VLOGS` is unset. Takes a few seconds at most when the server does not answer, and never waits
+/// for the queued events, but the caller must still not hold up anything that matters for it.
 pub fn sync_ship(service: &str, message: &str, extra: &[(&str, Value)]) {
-    let Some(ship) = SHIP.lock().unwrap().as_ref().cloned() else {
+    let Some(ship) = SHIP.get() else {
         return;
     };
     let mut fields = Map::new();
@@ -250,16 +262,17 @@ pub fn sync_ship(service: &str, message: &str, extra: &[(&str, Value)]) {
     fields.insert("service".into(), Value::from(service.to_string()));
     fields.insert("host".into(), Value::from(hostname()));
     fields.insert("level".into(), Value::from("info"));
+    fields.insert(TIME_FIELD.into(), Value::from(now()));
     for (k, v) in extra {
         fields.insert((*k).to_string(), v.clone());
     }
     let Ok(body) = serde_json::to_vec(&fields) else {
         return;
     };
-    post(&ship, &body);
+    post(ship, &body);
 }
 
-/// POST one flat jsonline body to VictoriaLogs over a short-lived TCP connection and read the
+/// POST a jsonline body (one or more records, one per line) to VictoriaLogs over a short-lived TCP connection and read the
 /// reply. Best-effort.
 fn post(ship: &Ship, body: &[u8]) {
     let Ok(mut s) = TcpStream::connect_timeout(&ship.addr, Duration::from_secs(2)) else {
@@ -280,21 +293,41 @@ fn post(ship: &Ship, body: &[u8]) {
     let _ = s.read_to_end(&mut buf);
 }
 
-/// Drain the shipping channel, posting each line; acknowledge flush barriers once the queue
-/// ahead of them is empty. Stops when the channel is closed (the process is exiting).
-fn drain(rx: Receiver<Item>) {
-    while let Ok(item) = rx.recv() {
-        match item {
-            Item::Line(body) => {
-                if let Some(ship) = SHIP.lock().unwrap().as_ref().cloned() {
-                    post(&ship, &body);
+/// Drain the shipping channel: everything that is waiting goes out in one request, up to `BATCH`
+/// events; a flush barrier is acknowledged once the events ahead of it have been sent. Stops when
+/// the channel is closed (the process is exiting).
+fn drain(rx: Receiver<Item>, ship: &Ship) {
+    while let Ok(first) = rx.recv() {
+        let (mut body, mut acks, mut next) = (Vec::new(), Vec::new(), Some(first));
+        for _ in 0..BATCH {
+            match next.take().or_else(|| rx.try_recv().ok()) {
+                Some(Item::Line(line)) => {
+                    if !body.is_empty() {
+                        body.push(b'\n');
+                    }
+                    body.extend_from_slice(&line);
                 }
-            }
-            Item::Flush(ack) => {
-                let _ = ack.send(());
+                Some(Item::Flush(ack)) => {
+                    acks.push(ack);
+                    break;
+                }
+                None => break,
             }
         }
+        if !body.is_empty() {
+            post(ship, &body);
+        }
+        for ack in acks {
+            let _ = ack.send(());
+        }
     }
+}
+
+/// The current time as RFC 3339, the way the journal's JSON records carry it.
+fn now() -> String {
+    let mut out = String::new();
+    let _ = SystemTime.format_time(&mut Writer::new(&mut out));
+    out
 }
 
 /// The machine's short hostname.
@@ -351,6 +384,70 @@ mod tests {
         let q = format!("?_stream_fields={STREAM_FIELDS}&_msg_field={MSG_FIELD}");
         assert!(q.contains("_stream_fields=service,host"));
         assert!(q.contains("_msg_field=_msg"));
+    }
+
+    /// A stand-in log server that takes `delay` per request and hands over each request body.
+    fn slow_server(delay: Duration) -> (std::net::SocketAddr, Receiver<String>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for s in listener.incoming() {
+                let (Ok(mut s), tx) = (s, tx.clone()) else { return };
+                std::thread::spawn(move || {
+                    let (mut raw, mut buf) = (Vec::new(), [0u8; 65536]);
+                    let _ = s.set_read_timeout(Some(delay));
+                    while let Ok(n) = s.read(&mut buf) {
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                    }
+                    let text = String::from_utf8_lossy(&raw).into_owned();
+                    let _ = tx.send(text.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default());
+                    let _ = s.write_all(b"HTTP/1.0 200 OK\r\n\r\n");
+                });
+            }
+        });
+        (addr, rx)
+    }
+
+    /// The whole logger against a slow server: a steady flood of events must neither reach the
+    /// server from below the filter nor hold up a power event. (One test: `init` is once per process.)
+    #[test]
+    fn a_flood_of_events_does_not_hold_up_a_power_event() {
+        let (addr, bodies) = slow_server(Duration::from_millis(50));
+        // SAFETY: no other test reads or writes the environment.
+        unsafe { std::env::set_var("VLOGS", addr.to_string()) };
+        init_with_default("test", "APPLOG_TEST_LOG", "info");
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let flood = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    tracing::trace!("below the filter");
+                    tracing::info!("a busy app");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            })
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        let started = std::time::Instant::now();
+        sync_ship("test", "power requested", &[("event", Value::from("requested"))]);
+        let took = started.elapsed();
+        stop.store(true, Ordering::SeqCst);
+        flood.join().unwrap();
+        flush();
+        assert!(took < Duration::from_secs(1), "sync_ship waited {took:?} behind the queued events");
+
+        let lines: Vec<Value> = bodies
+            .try_iter()
+            .flat_map(|b| b.lines().map(|l| serde_json::from_str(l).unwrap()).collect::<Vec<Value>>())
+            .collect();
+        assert!(lines.iter().any(|l| l["_msg"] == "power requested" && l["event"] == "requested"));
+        assert!(lines.iter().filter(|l| l["_msg"] == "a busy app").count() > 20, "{} lines", lines.len());
+        assert!(lines.iter().all(|l| l["level"] != "trace"), "a trace event was shipped");
+        assert!(lines.iter().all(|l| l["_time"].as_str().is_some_and(|t| t.ends_with('Z'))), "{lines:?}");
     }
 
     #[test]

@@ -9,7 +9,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, VecModel};
@@ -20,6 +20,8 @@ mod bluez;
 mod gamepad;
 // Generated posters for the game group tiles.
 mod groups;
+// How long the screens take to appear, for the logs.
+mod timing;
 
 slint::include_modules!();
 
@@ -60,7 +62,19 @@ fn refresh_update_state(ui: &App, available_file: &str) {
     // `pending` holds the version the last install built; it counts only until that version runs.
     ui.set_pending(available_upgrade(&dir.join("pending").to_string_lossy(), installed).into());
     let state = std::fs::read_to_string(dir.join("upgrade-status")).unwrap_or_default();
-    ui.set_upgrade_state(state.trim().replace("done", "").into());
+    ui.set_upgrade_state(install_state(&state, &ui.get_available()).into());
+}
+
+/// What the settings page says about the last install ("running", "failed" or ""), from the text of
+/// `upgrade-status`: a word, then the version it was for. A failure matters only while that version
+/// is still on offer; once it runs (installed another way) or a newer one is out, it is old news.
+fn install_state(status: &str, available: &str) -> &'static str {
+    let mut words = status.split_whitespace();
+    match (words.next(), words.next()) {
+        (Some("running"), _) => "running",
+        (Some("failed"), version) if !available.is_empty() && version.is_none_or(|v| v.trim_start_matches('v') == available) => "failed",
+        _ => "",
+    }
 }
 
 /// A bare HTTP/1.0 GET: mediad is on localhost and replies with a Content-Length.
@@ -96,20 +110,38 @@ fn get_json(addr: &str, path: &str) -> Result<Value, String> {
 }
 
 /// Fetch an item's artwork into the cache and decode it.
-fn load_art(addr: &str, id: &str, cache: &Path, live: bool) -> Option<Image> {
+fn load_art(addr: &str, id: &str, cache: &Path, live: bool, load: &mut timing::Load) -> Option<Image> {
+    let started = Instant::now();
+    let (art, fetched) = find_art(addr, id, cache, live);
+    count_art(load, started, art.is_some(), fetched);
+    art
+}
+
+/// Add one picture to what a load did.
+fn count_art(load: &mut timing::Load, started: Instant, found: bool, fetched: bool) {
+    load.art += started.elapsed();
+    match (found, fetched) {
+        (false, _) => load.art_missing += 1,
+        (true, true) => load.art_fetched += 1,
+        (true, false) => load.art_from_disk += 1,
+    }
+}
+
+/// The picture, and whether it had to be fetched.
+fn find_art(addr: &str, id: &str, cache: &Path, live: bool) -> (Option<Image>, bool) {
     // A poster already on disk is used as it is: decoding it is cheap, fetching it is not.
     for ext in ["jpg", "png", "webp"] {
         let file = cache.join(format!("{id}.{ext}"));
         if file.exists() {
             if let Ok(img) = Image::load_from_path(&file) {
-                return Some(img);
+                return (Some(img), false);
             }
         }
     }
     if !live {
-        return None;
+        return (None, false);
     }
-    load_image(addr, &format!("/items/{id}/art"), id, cache)
+    (load_image(addr, &format!("/items/{id}/art"), id, cache), true)
 }
 
 /// Fetch an image from mediad (`path`) into the cache under `key` and decode it.
@@ -193,7 +225,7 @@ fn load_detail(addr: &str, id: &str) -> Result<Detail, String> {
 }
 
 /// The tiles of one season; thumbnails are fetched now, for just these episodes.
-fn season_tiles(addr: &str, season: &Season, channel_view: bool, cache: &Path) -> Vec<EpisodeData> {
+fn season_tiles(addr: &str, season: &Season, channel_view: bool, cache: &Path, load: &mut timing::Load) -> Vec<EpisodeData> {
     let _ = std::fs::create_dir_all(cache);
     season
         .episodes
@@ -203,7 +235,12 @@ fn season_tiles(addr: &str, season: &Season, channel_view: bool, cache: &Path) -
             let art = e["has_art"]
                 .as_bool()
                 .unwrap_or(false)
-                .then(|| load_image(addr, &format!("/episodes/{id}/art"), id, cache))
+                .then(|| {
+                    let started = Instant::now();
+                    let art = load_image(addr, &format!("/episodes/{id}/art"), id, cache);
+                    count_art(load, started, art.is_some(), true);
+                    art
+                })
                 .flatten();
             let aired = e["aired"].as_str().unwrap_or_default();
             let number = e["episode"].as_i64().unwrap_or(0);
@@ -228,15 +265,20 @@ fn season_tiles(addr: &str, season: &Season, channel_view: bool, cache: &Path) -
         .collect()
 }
 
-fn set_season(ui: &App, addr: &str, detail: &Detail, idx: usize, cache: &Path) {
+/// Show one season of the page. `wait` is what the viewer is waiting for, since `since`, and `data` the
+/// part of it already spent on mediad's listing.
+fn set_season(ui: &App, addr: &str, detail: &Detail, idx: usize, cache: &Path, wait: timing::Wait, since: Instant, data: Duration) {
     let Some(season) = detail.seasons.get(idx) else { return };
     // A channel's tabs are years (numeric labels); a show's say "Season".
     let channel_view = !season.label.starts_with("Season") && season.label != "Specials";
-    ui.set_episodes(ModelRc::new(VecModel::from(season_tiles(addr, season, channel_view, cache))));
+    let mut load = timing::Load { why: detail.id.clone(), source: "mediad", rows: 1, cards: season.episodes.len(), data, ..Default::default() };
+    ui.set_episodes(ModelRc::new(VecModel::from(season_tiles(addr, season, channel_view, cache, &mut load))));
+    shown_next_frame(ui, wait, since, load);
 }
 
 /// Open the page for a show or channel at the given season and episode.
 fn open_detail(ui: &App, addr: &str, id: &str, season: usize, ep: usize, cache: &Path) -> Option<Detail> {
+    let since = Instant::now();
     let detail = match load_detail(addr, id) {
         Ok(d) if !d.seasons.is_empty() => d,
         Ok(_) => {
@@ -248,6 +290,7 @@ fn open_detail(ui: &App, addr: &str, id: &str, season: usize, ep: usize, cache: 
             return None;
         }
     };
+    let data = since.elapsed();
     let season = season.min(detail.seasons.len() - 1);
     ui.set_detail_title(detail.title.as_str().into());
     ui.set_detail_id(id.into());
@@ -255,7 +298,7 @@ fn open_detail(ui: &App, addr: &str, id: &str, season: usize, ep: usize, cache: 
         detail.seasons.iter().map(|s| SharedString::from(s.label.as_str())).collect::<Vec<_>>(),
     )));
     ui.set_sel_season(season as i32);
-    set_season(ui, addr, &detail, season, cache);
+    set_season(ui, addr, &detail, season, cache, timing::Wait::Page, since, data);
     let eps = ui.get_episodes().row_count();
     applog::debug!(%id, season, ep, episodes = eps, "page contents set");
     ui.set_sel_ep(ep.min(eps.saturating_sub(1)) as i32);
@@ -295,7 +338,7 @@ fn launch(ui: &App, id: &str, inproc: bool, play: &str) {
         ui.set_loading(false);
         // What was just watched leaves the Everything and Movies rows.
         if let Some((mediad, cache)) = RELOAD.get() {
-            match load_rows(mediad, cache, true) {
+            match load_rows(mediad, cache, true, "playback") {
                 Ok(rows) => set_rows_keep_cols(ui, rows),
                 Err(e) => tracing::warn!(error = %e, "cannot reload rows after playback"),
             }
@@ -363,17 +406,36 @@ fn row_path(id: &str) -> String {
     format!("/rows/{id}?seed={}", row_seed())
 }
 
+/// Home rows with how they were loaded, for the load time records.
+struct Rows {
+    rows: Vec<RowData>,
+    since: Instant,
+    load: timing::Load,
+}
+
+/// Tell the timing records that new content is set; the next frame that is drawn shows it.
+fn shown_next_frame(ui: &App, wait: timing::Wait, since: Instant, load: timing::Load) {
+    timing::loaded(wait, since, load);
+    ui.set_frame_mark(ui.get_frame_mark() + 1);
+}
+
 /// The home rows. `live = false` builds them from the cache alone (no network, no downloads).
-fn load_rows(addr: &str, cache: &Path, live: bool) -> Result<Vec<RowData>, String> {
+/// `why` says what asked for them, for the load time records.
+fn load_rows(addr: &str, cache: &Path, live: bool, why: &str) -> Result<Rows, String> {
+    let since = Instant::now();
+    let mut load = timing::Load { why: why.into(), source: if live { "mediad" } else { "cache" }, ..Default::default() };
     let _ = std::fs::create_dir_all(cache);
     let listing = rows_json(addr, "/rows", cache, live)?;
+    load.data += since.elapsed();
     let mut out = Vec::new();
     for info in listing["rows"].as_array().ok_or("no rows")? {
         if info["count"].as_u64().unwrap_or(0) == 0 {
             continue;
         }
         let id = info["id"].as_str().unwrap_or_default();
+        let asked = Instant::now();
         let row = rows_json(addr, &row_path(id), cache, live)?;
+        load.data += asked.elapsed();
         let items = row["items"].as_array().map(|a| a.as_slice()).unwrap_or_default();
         let mut tiles: Vec<TileData> = items
             .iter()
@@ -383,7 +445,7 @@ fn load_rows(addr: &str, cache: &Path, live: bool) -> Result<Vec<RowData>, Strin
                 let art = if it["kind"] == "group" {
                     Some(group_art(tid))
                 } else {
-                    it["art"].is_string().then(|| load_art(addr, tid, cache, live)).flatten()
+                    it["art"].is_string().then(|| load_art(addr, tid, cache, live, &mut load)).flatten()
                 };
                 tile_data(it, art)
             })
@@ -400,6 +462,7 @@ fn load_rows(addr: &str, cache: &Path, live: bool) -> Result<Vec<RowData>, Strin
                 viewed: false,
             });
         }
+        load.cards += tiles.len();
         out.push(RowData {
             id: id.into(),
             label: info["label"].as_str().unwrap_or(id).into(),
@@ -407,7 +470,8 @@ fn load_rows(addr: &str, cache: &Path, live: bool) -> Result<Vec<RowData>, Strin
             tiles: ModelRc::new(VecModel::from(tiles)),
         });
     }
-    Ok(out)
+    load.rows = out.len();
+    Ok(Rows { rows: out, since, load })
 }
 
 /// The poster of a game group tile (`games:nes`, `games:year:1983`).
@@ -430,15 +494,21 @@ fn tile_data(it: &Value, art: Option<Image>) -> TileData {
 }
 
 /// Swap in freshly loaded rows, keeping each row's remembered column (matched by row id).
-fn set_rows_keep_cols(ui: &App, mut rows: Vec<RowData>) {
+fn set_rows_keep_cols(ui: &App, mut loaded: Rows) {
     let old = ui.get_rows();
-    for r in rows.iter_mut() {
+    for r in loaded.rows.iter_mut() {
         let prev = (0..old.row_count()).filter_map(|i| old.row_data(i)).find(|o| o.id == r.id);
         if let Some(o) = prev {
             r.col = o.col.min(r.tiles.row_count() as i32 - 1).max(0);
         }
     }
-    ui.set_rows(ModelRc::new(VecModel::from(rows)));
+    set_rows(ui, loaded);
+}
+
+/// Put loaded rows on the home screen and time them.
+fn set_rows(ui: &App, loaded: Rows) {
+    ui.set_rows(ModelRc::new(VecModel::from(loaded.rows)));
+    shown_next_frame(ui, timing::Wait::Cards, loaded.since, loaded.load);
 }
 
 /// The raw row listing, to tell whether the library changed without fetching every row.
@@ -561,7 +631,7 @@ fn refresh_after_toggle(
             Err(e) => tracing::warn!(%id, error = %e, "cannot refresh the page after watched toggle"),
         }
     } else {
-        match load_rows(mediad, cache, true) {
+        match load_rows(mediad, cache, true, "watched mark") {
             Ok(rows) => set_rows_keep_cols(ui, rows),
             Err(e) => tracing::warn!(error = %e, "cannot reload rows after watched toggle"),
         }
@@ -570,8 +640,10 @@ fn refresh_after_toggle(
 
 /// Open one row as a plain list (no artwork, so a big library opens at once).
 fn show_all(ui: &App, mediad: &str, cache: &Path, row_id: &str, label: SharedString) {
+    let since = Instant::now();
     match rows_json(mediad, &row_path(row_id), cache, true) {
         Ok(v) => {
+            let data = since.elapsed();
             let mut items: Vec<TileData> = v["items"]
                 .as_array()
                 .map(|a| a.as_slice())
@@ -582,10 +654,12 @@ fn show_all(ui: &App, mediad: &str, cache: &Path, row_id: &str, label: SharedStr
             // The full list is for finding a title, so it is alphabetical whatever the row's order.
             items.sort_by_cached_key(|t| t.title.to_lowercase());
             tracing::info!(row = row_id, items = items.len(), "show all opened");
+            let load = timing::Load { why: row_id.into(), source: "mediad", rows: 1, cards: items.len(), data, ..Default::default() };
             ui.set_all_title(label);
             ui.set_all_items(ModelRc::new(VecModel::from(items)));
             ui.set_sel_all(0);
             ui.set_all_open(true);
+            shown_next_frame(ui, timing::Wait::FullList, since, load);
         }
         Err(e) => tracing::warn!(error = %e, "cannot load the full row"),
     }
@@ -621,6 +695,36 @@ fn power_event(event: &str, action: &str, detail: &str) {
             ("detail", serde_json::Value::from(detail)),
         ],
     );
+}
+
+/// How long `systemctl reboot` may take to answer; it only hands the request to logind.
+const POWER_ANSWER: Duration = Duration::from_secs(15);
+/// How long an accepted reboot or shutdown may leave the UI running.
+const POWER_DOWN: Duration = Duration::from_secs(45);
+
+/// Run `cmd action` (`systemctl reboot`), for at most `limit`: a command that hangs is killed and
+/// counts as failed. Returns what happened, for the power event.
+fn ask_power(cmd: &str, action: &str, limit: Duration) -> Result<String, String> {
+    // No terminal on stdin: systemctl would otherwise wait there for a password nobody can type.
+    let mut child = Command::new(cmd)
+        .arg(action)
+        .stdin(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("cannot run {cmd}: {e}"))?;
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(s)) if s.success() => return Ok(format!("{cmd} exited {s}")),
+            Ok(Some(s)) => return Err(format!("{cmd} exited {s}")),
+            Ok(None) if started.elapsed() < limit => std::thread::sleep(Duration::from_millis(50)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{cmd} gave no answer within {} s", limit.as_secs_f32()));
+            }
+            Err(e) => return Err(format!("cannot wait for {cmd}: {e}")),
+        }
+    }
 }
 
 const TICK_RATE: u32 = 44_100;
@@ -973,6 +1077,7 @@ fn game_menu() -> Result<(), slint::PlatformError> {
 }
 
 fn main() -> Result<(), slint::PlatformError> {
+    timing::start();
     applog::init_with_default(
         "appliance-ui",
         "UI_LOG",
@@ -998,6 +1103,10 @@ fn main() -> Result<(), slint::PlatformError> {
     let _ = RELOAD.set((mediad.clone(), cache.clone()));
     let ui = App::new()?;
     ui.set_version(env!("CARGO_PKG_VERSION").into());
+    ui.on_frame_drawn(|_| {
+        timing::drawn();
+        slint::Color::default()
+    });
     // The update checker writes the newest published version to this file; the settings button
     // wears a badge while it is newer than ours. Polled, so it appears without a restart.
     let update_file = env_or("UI_UPDATE_FILE", "/var/lib/appliance/available-version");
@@ -1053,16 +1162,16 @@ fn main() -> Result<(), slint::PlatformError> {
     // mediad may still be starting (or rescanning); show an empty UI rather than dying.
     // The rows of the last run are on disk: paint those at once (no network, no downloads) so the
     // screen is never blank while mediad answers, then replace them with the live ones.
-    let cached = load_rows(&mediad, &cache, false).ok().filter(|r| !r.is_empty());
+    let cached = load_rows(&mediad, &cache, false, "start").ok().filter(|r| !r.rows.is_empty());
     let from_cache = cached.is_some();
     let rows = cached.unwrap_or_else(|| {
-        load_rows(&mediad, &cache, true).unwrap_or_else(|e| {
+        load_rows(&mediad, &cache, true, "start").unwrap_or_else(|e| {
             tracing::error!(error = %e, "cannot load rows");
-            Vec::new()
+            Rows { rows: Vec::new(), since: Instant::now(), load: timing::Load { why: "start".into(), source: "mediad", ..Default::default() } }
         })
     });
-    tracing::info!(rows = rows.len(), from_cache, "rows loaded");
-    ui.set_rows(ModelRc::new(VecModel::from(rows)));
+    tracing::info!(rows = rows.rows.len(), from_cache, "rows loaded");
+    set_rows(&ui, rows);
     let (r, c) = restore_focus();
     ui.set_sel_row(r.max(0));
     ui.set_sel_col(c.max(0));
@@ -1071,9 +1180,9 @@ fn main() -> Result<(), slint::PlatformError> {
         let (weak, mediad, cache) = (ui.as_weak(), mediad.clone(), cache.clone());
         first_refresh.start(slint::TimerMode::SingleShot, Duration::from_millis(300), move || {
             let Some(ui) = weak.upgrade() else { return };
-            match load_rows(&mediad, &cache, true) {
+            match load_rows(&mediad, &cache, true, "start") {
                 Ok(rows) => {
-                    tracing::info!(rows = rows.len(), "rows refreshed from mediad");
+                    tracing::info!(rows = rows.rows.len(), "rows refreshed from mediad");
                     set_rows_keep_cols(&ui, rows);
                     let last = ui.get_rows().row_count() as i32 - 1;
                     ui.set_sel_row(ui.get_sel_row().min(last));
@@ -1095,9 +1204,9 @@ fn main() -> Result<(), slint::PlatformError> {
             if sig == *seen.borrow() {
                 return;
             }
-            match load_rows(&mediad, &cache, true) {
+            match load_rows(&mediad, &cache, true, "library changed") {
                 Ok(rows) => {
-                    tracing::info!(rows = rows.len(), "rows refreshed");
+                    tracing::info!(rows = rows.rows.len(), "rows refreshed");
                     set_rows_keep_cols(&ui, rows);
                     let last = ui.get_rows().row_count() as i32 - 1;
                     ui.set_sel_row(ui.get_sel_row().min(last));
@@ -1190,8 +1299,8 @@ fn main() -> Result<(), slint::PlatformError> {
         applog::debug!(?codes, "remote button reached the UI");
     });
     // Logging a power event writes to the console and waits for the log server, and `systemctl reboot`
-    // waits for the shutdown job: none of it may run on the UI thread, or the screen freezes (once for
-    // a full minute) instead of showing the "Rebooting…" spinner.
+    // waits for an answer: none of it may run on the UI thread, or the screen freezes instead of
+    // showing the "Rebooting…" spinner. And the action never waits for its own log record.
     ui.on_arm(|action| {
         let action = action.to_string();
         std::thread::spawn(move || power_event("armed", &action, "press select again within 3 s to confirm"));
@@ -1205,29 +1314,26 @@ fn main() -> Result<(), slint::PlatformError> {
         let action = action.to_string();
         let weak = weak.clone();
         std::thread::spawn(move || {
-            power_event("requested", &action, "confirmed on the remote");
-            let cmd = env_or("UI_POWER_CMD", "systemctl");
-            let accepted = match Command::new(&cmd).arg(&action).status() {
-                Ok(s) if s.success() => {
-                    power_event("accepted", &action, &format!("{cmd} exited {s}"));
-                    true
-                }
-                Ok(s) => {
-                    power_event("failed", &action, &format!("{cmd} exited {s}"));
-                    false
-                }
-                Err(e) => {
-                    power_event("failed", &action, &format!("cannot run {cmd}: {e}"));
-                    false
-                }
-            };
-            // The box is not going down after all: give the screen back.
-            if !accepted {
-                let _ = weak.upgrade_in_event_loop(|ui| {
-                    ui.set_loading(false);
-                    ui.set_loading_text("".into());
-                });
+            {
+                let action = action.clone();
+                std::thread::spawn(move || power_event("requested", &action, "confirmed on the remote"));
             }
+            let cmd = env_or("UI_POWER_CMD", "systemctl");
+            match ask_power(&cmd, &action, POWER_ANSWER) {
+                Ok(detail) => {
+                    power_event("accepted", &action, &detail);
+                    // The shutdown ends this process within seconds; still being here means it is stuck.
+                    std::thread::sleep(POWER_DOWN);
+                    power_event("stalled", &action, &format!("still running {} s after it was accepted", POWER_DOWN.as_secs()));
+                }
+                Err(detail) => power_event("failed", &action, &detail),
+            }
+            // The box is not going down after all: give the screen back.
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                ui.set_loading(false);
+                ui.set_loading_text("".into());
+                ui.invoke_say(if action == "reboot" { "The restart did not work" } else { "The shutdown did not work" }.into());
+            });
         });
     });
 
@@ -1245,7 +1351,7 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_season_changed(move |idx| {
             let Some(ui) = weak.upgrade() else { return };
             if let Some(d) = page.borrow().as_ref() {
-                set_season(&ui, &mediad, d, idx as usize, &cache_dir);
+                set_season(&ui, &mediad, d, idx as usize, &cache_dir, timing::Wait::Season, Instant::now(), Duration::ZERO);
                 ui.set_sel_ep(0);
             }
         });
@@ -1446,6 +1552,33 @@ mod update_tests {
         assert!(version_parts("0.2.10") > version_parts("0.2.4"));
         assert!(version_parts("v1.0.0") > version_parts("0.9.9"));
         assert_eq!(version_parts("0.2.4"), version_parts("v0.2.4"));
+    }
+
+    #[test]
+    fn a_failed_install_is_shown_only_while_that_version_is_on_offer() {
+        // Up to date: the version that failed to install runs now (installed another way).
+        assert_eq!(install_state("failed\n", ""), "");
+        assert_eq!(install_state("failed 0.7.1\n", ""), "");
+        // Still on offer: say so. Status files from before 0.7.1 name no version.
+        assert_eq!(install_state("failed 0.7.1\n", "0.7.1"), "failed");
+        assert_eq!(install_state("failed v0.7.1\n", "0.7.1"), "failed");
+        assert_eq!(install_state("failed\n", "0.7.1"), "failed");
+        // A newer version than the one that failed has had no attempt yet.
+        assert_eq!(install_state("failed 0.7.1\n", "0.7.2"), "");
+        assert_eq!(install_state("running 0.7.1\n", "0.7.1"), "running");
+        assert_eq!(install_state("done 0.7.1\n", "0.7.1"), "");
+        assert_eq!(install_state("", "0.7.1"), "");
+    }
+
+    #[test]
+    fn a_power_command_that_hangs_or_fails_gives_up() {
+        let limit = Duration::from_millis(300);
+        assert!(ask_power("true", "reboot", limit).is_ok());
+        assert!(ask_power("false", "reboot", limit).unwrap_err().contains("exited"));
+        assert!(ask_power("/no/such/command", "reboot", limit).unwrap_err().contains("cannot run"));
+        let started = Instant::now();
+        assert!(ask_power("sleep", "30", limit).unwrap_err().contains("no answer"));
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

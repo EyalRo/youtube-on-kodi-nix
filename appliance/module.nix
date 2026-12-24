@@ -154,7 +154,10 @@ in
 
     systemd.tmpfiles.rules =
       [ "d ${cfg.stateDir} 0750 ${cfg.user} ${cfg.group} -" ]
-      ++ [ "d ${cfg.stateDir}/art 0750 ${cfg.user} ${cfg.group} -" ];
+      ++ [ "d ${cfg.stateDir}/art 0750 ${cfg.user} ${cfg.group} -" ]
+      # At boot no install is running, whatever the file says after a power cut in the middle of one,
+      # and an old failure is no longer news.
+      ++ lib.optional cfg.updateCheck.enable "r! ${dirOf cfg.updateCheck.file}/upgrade-status";
 
     systemd.services.mediad = {
       description = "Media appliance library daemon";
@@ -267,8 +270,9 @@ in
     };
 
     # Started from the settings page (polkit rule in kiosk.nix). Builds the new system as the next
-    # boot entry. `upgrade-status` is running/done/failed for the UI; `pending` names the version
-    # waiting for a reboot (the UI shows it until it is the version that runs).
+    # boot entry. `upgrade-status` is running/done/failed and the version, for the UI; `pending` names
+    # the version waiting for a reboot (the UI shows it until it is the version that runs). Why an
+    # install failed is in this unit's journal.
     systemd.services.appliance-upgrade = mkIf (cfg.updateCheck.enable && cfg.updateCheck.install.flake != null) {
       description = "Install the newest appliance version as the next boot entry";
       after = [ "network-online.target" ];
@@ -276,17 +280,21 @@ in
       path = [ config.nix.package pkgs.nixos-rebuild pkgs.git pkgs.openssh pkgs.coreutils ];
       environment.HOME = "/root";
       script = ''
-        dir=$(dirname ${cfg.updateCheck.file})
+        dir=${dirOf cfg.updateCheck.file}
         mkdir -p "$dir"
         want=$(head -n1 ${cfg.updateCheck.file} | tr -d ' \r')
-        echo running > "$dir/upgrade-status"
-        if nixos-rebuild boot --refresh --flake ${lib.escapeShellArg cfg.updateCheck.install.flake} \
-            ${lib.concatStringsSep " " (lib.mapAttrsToList (n: u: "--override-input ${lib.escapeShellArg n} ${lib.escapeShellArg u}") cfg.updateCheck.install.overrideInputs)}; then
-          printf '%s\n' "$want" > "$dir/pending"
-          echo done > "$dir/upgrade-status"
-        else
-          echo failed > "$dir/upgrade-status"
-          exit 1
+        echo "running $want" > "$dir/upgrade-status"
+        nixos-rebuild boot --refresh --flake ${lib.escapeShellArg cfg.updateCheck.install.flake} \
+          ${lib.concatStringsSep " " (lib.mapAttrsToList (n: u: "--override-input ${lib.escapeShellArg n} ${lib.escapeShellArg u}") cfg.updateCheck.install.overrideInputs)}
+        printf '%s\n' "$want" > "$dir/pending"
+        echo "done $want" > "$dir/upgrade-status"
+      '';
+      # Runs however the install ended, a timeout or a kill included, so the settings page never keeps
+      # saying "Installing".
+      postStop = ''
+        status=${dirOf cfg.updateCheck.file}/upgrade-status
+        if [ "$SERVICE_RESULT" != success ] && read -r _ want < "$status"; then
+          echo "failed $want" > "$status"
         fi
       '';
       serviceConfig = {

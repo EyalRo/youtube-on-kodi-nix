@@ -76,6 +76,9 @@ pkgs.testers.runNixOSTest {
         machine.sleep(5)
         machine.screenshot("cage-1-ui")
         assert os.path.getsize(os.path.join(machine.out_dir, "cage-1-ui.png")) > 20000
+        # The load times are measured to the frame that shows the cards.
+        for wait in ["first_screen", "cards_ready", "cards"]:
+            assert f'"timing":"{wait}"' in ui_log(), ui_log()
 
     with subtest("keys reach the UI through cage"):
         for k in ["right", "down"]:

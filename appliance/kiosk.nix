@@ -45,6 +45,21 @@ let
     EOF
   '';
 
+  # No pointer on the TV. cage draws one as soon as any device counts as a mouse (many remotes do) and
+  # has no option to leave it out, so it gets a cursor theme whose only cursor is one transparent
+  # pixel. Clicks still arrive. The file is a 1x1 Xcursor image with the pixel 0x00000000.
+  hiddenCursor = pkgs.runCommand "hidden-cursor-theme" { } ''
+    d=$out/share/icons/default/cursors
+    mkdir -p $d
+    echo 'WGN1chAAAAAAAAEAAQAAAAIA/f8YAAAAHAAAACQAAAACAP3/GAAAAAEAAAABAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAA=' | base64 -d > $d/left_ptr
+    ln -s left_ptr $d/default
+  '';
+  # Set in a wrapper, not in the unit's environment: the PAM session replaces XCURSOR_PATH there.
+  cageWithoutCursor = pkgs.writeShellScriptBin "cage" ''
+    export XCURSOR_PATH=${hiddenCursor}/share/icons
+    exec ${pkgs.cage}/bin/cage "$@"
+  '';
+
   # cage mode: set the wanted output mode (if any) before the UI draws its first frame.
   cageSession = pkgs.writeShellScript "appliance-cage-session" ''
     ${lib.optionalString (cfg.outputMode != null) ''
@@ -244,6 +259,7 @@ in
     # logind session.
     services.cage = mkIf (cfg.display == "cage") {
       enable = true;
+      package = cageWithoutCursor;
       user = cfg.user;
       program = "${cageSession}";
       environment = uiEnv // {
