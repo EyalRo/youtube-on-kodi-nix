@@ -41,7 +41,8 @@ impl Wait {
     fn budget(self) -> Duration {
         Duration::from_millis(match self {
             Wait::FirstScreen => 3_000,
-            Wait::CardsReady => 8_000,
+            // Includes waiting for the NAS: the UI starts before mediad does.
+            Wait::CardsReady => 15_000,
             Wait::Cards => 3_000,
             Wait::Page => 1_500,
             Wait::Season | Wait::FullList => 1_000,
@@ -65,6 +66,8 @@ pub struct Load {
     pub art: Duration,
     pub art_fetched: usize,
     pub art_from_disk: usize,
+    /// Pictures that were on the screen already and were kept.
+    pub art_reused: usize,
     /// Cards that should have a picture and got none.
     pub art_missing: usize,
 }
@@ -121,7 +124,7 @@ fn report(wait: Wait, took: Duration, load: &Load) {
             tracing::$level!(
                 timing = wait.name(), ms = ms(took), slow, why = %load.why, source = load.source,
                 rows = load.rows, cards = load.cards, data_ms = ms(load.data), art_ms = ms(load.art),
-                art_fetched = load.art_fetched, art_from_disk = load.art_from_disk, art_missing = load.art_missing,
+                art_fetched = load.art_fetched, art_from_disk = load.art_from_disk, art_reused = load.art_reused, art_missing = load.art_missing,
                 uptime_ms, "{message}"
             )
         };

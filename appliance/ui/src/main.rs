@@ -338,7 +338,7 @@ fn launch(ui: &App, id: &str, inproc: bool, play: &str) {
         ui.set_loading(false);
         // What was just watched leaves the Everything and Movies rows.
         if let Some((mediad, cache)) = RELOAD.get() {
-            match load_rows(mediad, cache, true, "playback") {
+            match load_rows(mediad, cache, true, "playback", pictures(ui)) {
                 Ok(rows) => set_rows_keep_cols(ui, rows),
                 Err(e) => tracing::warn!(error = %e, "cannot reload rows after playback"),
             }
@@ -420,8 +420,9 @@ fn shown_next_frame(ui: &App, wait: timing::Wait, since: Instant, load: timing::
 }
 
 /// The home rows. `live = false` builds them from the cache alone (no network, no downloads).
-/// `why` says what asked for them, for the load time records.
-fn load_rows(addr: &str, cache: &Path, live: bool, why: &str) -> Result<Rows, String> {
+/// `why` says what asked for them, for the load time records. Pictures in `have` are not loaded
+/// again, so swapping in fresh rows does not freeze a screen that is in use.
+fn load_rows(addr: &str, cache: &Path, live: bool, why: &str, mut have: Pictures) -> Result<Rows, String> {
     let since = Instant::now();
     let mut load = timing::Load { why: why.into(), source: if live { "mediad" } else { "cache" }, ..Default::default() };
     let _ = std::fs::create_dir_all(cache);
@@ -442,11 +443,19 @@ fn load_rows(addr: &str, cache: &Path, live: bool, why: &str) -> Result<Rows, St
             .take(MAX_TILES)
             .map(|it| {
                 let tid = it["id"].as_str().unwrap_or_default();
-                let art = if it["kind"] == "group" {
-                    Some(group_art(tid))
-                } else {
-                    it["art"].is_string().then(|| load_art(addr, tid, cache, live, &mut load)).flatten()
+                let group = it["kind"] == "group";
+                let art = match have.get(tid) {
+                    _ if !group && !it["art"].is_string() => None,
+                    Some(shown) => {
+                        load.art_reused += 1;
+                        Some(shown.clone())
+                    }
+                    None if group => Some(group_art(tid)),
+                    None => load_art(addr, tid, cache, live, &mut load),
                 };
+                if let Some(art) = &art {
+                    have.insert(tid.to_string(), art.clone());
+                }
                 tile_data(it, art)
             })
             .collect();
@@ -493,16 +502,48 @@ fn tile_data(it: &Value, art: Option<Image>) -> TileData {
     }
 }
 
-/// Swap in freshly loaded rows, keeping each row's remembered column (matched by row id).
+/// Decoded pictures by item id.
+type Pictures = std::collections::HashMap<String, Image>;
+
+/// The pictures on the home screen.
+fn pictures(ui: &App) -> Pictures {
+    let rows = ui.get_rows();
+    let tiles = rows.iter().flat_map(|r| r.tiles.iter().collect::<Vec<_>>());
+    tiles.filter(|t| t.has_art).map(|t| (t.id.to_string(), t.art)).collect()
+}
+
+/// Where the focus goes in a reloaded row: it stays on the same title, or at the same place when
+/// that title is gone. The start of a row stays the start, whatever is there now.
+fn same_title(old: &[SharedString], new: &[SharedString], col: i32) -> i32 {
+    if col <= 0 {
+        return 0;
+    }
+    let found = old.get(col as usize).and_then(|id| new.iter().position(|n| n == id));
+    found.map_or(col.min(new.len() as i32 - 1).max(0), |i| i as i32)
+}
+
+/// Swap in freshly loaded rows. The remote may be in use, so the focus stays where the viewer put it:
+/// on the same row (matched by row id) and title.
 fn set_rows_keep_cols(ui: &App, mut loaded: Rows) {
-    let old = ui.get_rows();
+    let ids = |r: &RowData| r.tiles.iter().map(|t| t.id).collect::<Vec<_>>();
+    let old: Vec<RowData> = ui.get_rows().iter().collect();
+    let sel_row = ui.get_sel_row();
+    let focused = usize::try_from(sel_row).ok().and_then(|i| old.get(i)).map(|r| r.id.clone());
     for r in loaded.rows.iter_mut() {
-        let prev = (0..old.row_count()).filter_map(|i| old.row_data(i)).find(|o| o.id == r.id);
-        if let Some(o) = prev {
-            r.col = o.col.min(r.tiles.row_count() as i32 - 1).max(0);
+        if let Some(o) = old.iter().find(|o| o.id == r.id) {
+            // The row in focus has its column in sel-col; `col` is where the other rows were left.
+            let col = if focused.as_ref() == Some(&r.id) { ui.get_sel_col() } else { o.col };
+            r.col = same_title(&ids(o), &ids(r), col);
         }
     }
+    let same_row = loaded.rows.iter().position(|r| Some(&r.id) == focused.as_ref());
+    let row = same_row.map_or(sel_row.min(loaded.rows.len() as i32 - 1), |i| i as i32);
+    let col = usize::try_from(row).ok().map(|i| loaded.rows[i].col);
     set_rows(ui, loaded);
+    ui.set_sel_row(row);
+    if let Some(col) = col {
+        ui.set_sel_col(col);
+    }
 }
 
 /// Put loaded rows on the home screen and time them.
@@ -515,6 +556,19 @@ fn set_rows(ui: &App, loaded: Rows) {
 fn listing_sig(addr: &str) -> Option<String> {
     let (status, _, body) = get(addr, "/rows").ok()?;
     (status == 200).then(|| String::from_utf8_lossy(&body).into_owned())
+}
+
+/// Whether mediad answers. It starts once the NAS is mounted, which can be long after the screen shows
+/// the last run's cards; choosing one before that says so instead of doing nothing.
+fn library_ready(ui: &App, addr: &str) -> bool {
+    match get(addr, "/health") {
+        Ok(_) => true,
+        Err(e) => {
+            tracing::warn!(error = %e, "chosen before the library is ready");
+            ui.invoke_say("The library isn't ready yet".into());
+            false
+        }
+    }
 }
 
 fn state_dir() -> PathBuf {
@@ -631,7 +685,7 @@ fn refresh_after_toggle(
             Err(e) => tracing::warn!(%id, error = %e, "cannot refresh the page after watched toggle"),
         }
     } else {
-        match load_rows(mediad, cache, true, "watched mark") {
+        match load_rows(mediad, cache, true, "watched mark", pictures(ui)) {
             Ok(rows) => set_rows_keep_cols(ui, rows),
             Err(e) => tracing::warn!(error = %e, "cannot reload rows after watched toggle"),
         }
@@ -1076,6 +1130,10 @@ fn game_menu() -> Result<(), slint::PlatformError> {
     std::process::exit(CODE.load(std::sync::atomic::Ordering::SeqCst));
 }
 
+/// How often to ask for the rows until mediad has answered once, and after that.
+const FIRST_ANSWER_POLL: Duration = Duration::from_millis(300);
+const LIBRARY_POLL: Duration = Duration::from_secs(10);
+
 fn main() -> Result<(), slint::PlatformError> {
     timing::start();
     applog::init_with_default(
@@ -1159,14 +1217,14 @@ fn main() -> Result<(), slint::PlatformError> {
             Err(e) => tracing::error!(%unit, error = %e, "cannot run {cmd} to start the upgrade"),
         }
     });
-    // mediad may still be starting (or rescanning); show an empty UI rather than dying.
-    // The rows of the last run are on disk: paint those at once (no network, no downloads) so the
-    // screen is never blank while mediad answers, then replace them with the live ones.
-    let cached = load_rows(&mediad, &cache, false, "start").ok().filter(|r| !r.rows.is_empty());
+    // This starts without waiting for mediad, which waits for the NAS. The rows of the last run are on
+    // disk: paint those at once (no network, no downloads), then replace them with the live ones as
+    // soon as mediad answers. With nothing saved, an empty screen until then.
+    let cached = load_rows(&mediad, &cache, false, "start", Pictures::new()).ok().filter(|r| !r.rows.is_empty());
     let from_cache = cached.is_some();
     let rows = cached.unwrap_or_else(|| {
-        load_rows(&mediad, &cache, true, "start").unwrap_or_else(|e| {
-            tracing::error!(error = %e, "cannot load rows");
+        load_rows(&mediad, &cache, true, "start", Pictures::new()).unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "no rows yet: nothing saved and mediad does not answer");
             Rows { rows: Vec::new(), since: Instant::now(), load: timing::Load { why: "start".into(), source: "mediad", ..Default::default() } }
         })
     });
@@ -1175,45 +1233,31 @@ fn main() -> Result<(), slint::PlatformError> {
     let (r, c) = restore_focus();
     ui.set_sel_row(r.max(0));
     ui.set_sel_col(c.max(0));
-    let first_refresh = slint::Timer::default();
-    if from_cache {
-        let (weak, mediad, cache) = (ui.as_weak(), mediad.clone(), cache.clone());
-        first_refresh.start(slint::TimerMode::SingleShot, Duration::from_millis(300), move || {
-            let Some(ui) = weak.upgrade() else { return };
-            match load_rows(&mediad, &cache, true, "start") {
-                Ok(rows) => {
-                    tracing::info!(rows = rows.rows.len(), "rows refreshed from mediad");
-                    set_rows_keep_cols(&ui, rows);
-                    let last = ui.get_rows().row_count() as i32 - 1;
-                    ui.set_sel_row(ui.get_sel_row().min(last));
-                }
-                Err(e) => tracing::warn!(error = %e, "cannot refresh the cached rows"),
-            }
-        });
-    }
 
-    // mediad scans in the background (a NAS library takes a while the first time, and new
-    // downloads arrive later), so keep checking: when its row listing changes, reload the rows.
-    let seen = std::rc::Rc::new(std::cell::RefCell::new(listing_sig(&mediad).unwrap_or_default()));
+    // Ask mediad often until it first answers, so its rows replace the saved ones right away. Then it
+    // scans in the background (new downloads arrive later), so keep checking, less often: when its row
+    // listing changes, reload the rows.
+    let seen = std::cell::RefCell::new(if from_cache { None } else { listing_sig(&mediad) });
+    let asked = std::cell::Cell::new(Instant::now());
     let refresh = slint::Timer::default();
     {
         let (weak, mediad, cache) = (ui.as_weak(), mediad.clone(), cache.clone());
-        refresh.start(slint::TimerMode::Repeated, Duration::from_secs(10), move || {
+        refresh.start(slint::TimerMode::Repeated, FIRST_ANSWER_POLL, move || {
             let Some(ui) = weak.upgrade() else { return };
-            let Some(sig) = listing_sig(&mediad) else { return };
-            if sig == *seen.borrow() {
+            let first = seen.borrow().is_none();
+            if !first && asked.get().elapsed() < LIBRARY_POLL {
                 return;
             }
-            match load_rows(&mediad, &cache, true, "library changed") {
+            asked.set(Instant::now());
+            let Some(sig) = listing_sig(&mediad) else { return };
+            if seen.borrow().as_ref() == Some(&sig) {
+                return;
+            }
+            match load_rows(&mediad, &cache, true, if first { "start" } else { "library changed" }, pictures(&ui)) {
                 Ok(rows) => {
-                    tracing::info!(rows = rows.rows.len(), "rows refreshed");
+                    tracing::info!(rows = rows.rows.len(), "{}", if first { "rows refreshed from mediad" } else { "rows refreshed" });
                     set_rows_keep_cols(&ui, rows);
-                    let last = ui.get_rows().row_count() as i32 - 1;
-                    ui.set_sel_row(ui.get_sel_row().min(last));
-                    if let Some(r) = ui.get_rows().row_data(ui.get_sel_row().max(0) as usize) {
-                        ui.set_sel_col(ui.get_sel_col().min(r.tiles.row_count() as i32 - 1).max(0));
-                    }
-                    *seen.borrow_mut() = sig;
+                    *seen.borrow_mut() = Some(sig);
                 }
                 Err(e) => tracing::warn!(error = %e, "cannot refresh rows"),
             }
@@ -1385,6 +1429,9 @@ fn main() -> Result<(), slint::PlatformError> {
         let (page, mediad_c, cache_dir, play, cache_c) = (page.clone(), mediad.clone(), cache.join("episodes"), play.clone(), cache.clone());
         // Open a show/channel page, or start the movie/game/video.
         let choose = std::rc::Rc::new(move |ui: &App, tile: &TileData| {
+            if !library_ready(ui, &mediad_c) {
+                return;
+            }
             if tile.kind == "group" {
                 show_all(ui, &mediad_c, &cache_c, tile.id.as_str(), tile.title.clone());
             } else if matches!(tile.kind.as_str(), "show" | "channel") {
@@ -1406,6 +1453,9 @@ fn main() -> Result<(), slint::PlatformError> {
                 return;
             };
             if matches!(tile.kind.as_str(), "all" | "group") {
+                if !library_ready(&ui, &mediad) {
+                    return;
+                }
                 // "Show all" lists the whole row; a game group lists its games.
                 let label = if tile.kind == "group" {
                     tile.title.clone()
@@ -1467,6 +1517,9 @@ fn main() -> Result<(), slint::PlatformError> {
                     applog::debug!("menu pressed but nothing is menuable here");
                     return;
                 };
+                if !library_ready(&ui, &mediad) {
+                    return;
+                }
                 let season_q = season.map(|s| format!("&season={s}")).unwrap_or_default();
                 let watched = get_json(&mediad, &format!("/items/{id}/watched{season_q}"))
                     .and_then(|v| v["watched"].as_bool().ok_or_else(|| "no watched field".to_string()))
@@ -1546,6 +1599,19 @@ static LAUNCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::ne
 #[cfg(test)]
 mod update_tests {
     use super::*;
+
+    #[test]
+    fn the_focus_stays_on_its_title_when_a_row_is_reloaded() {
+        let ids = |s: &str| s.split_whitespace().map(SharedString::from).collect::<Vec<_>>();
+        // A new episode came first in the row.
+        assert_eq!(same_title(&ids("a b c"), &ids("new a b c"), 2), 3);
+        // Nothing was moved yet: stay at the start, on the new title.
+        assert_eq!(same_title(&ids("a b c"), &ids("new a b c"), 0), 0);
+        // The title was watched and left the row.
+        assert_eq!(same_title(&ids("a b c"), &ids("a c"), 1), 1);
+        assert_eq!(same_title(&ids("a b c"), &ids("a b"), 2), 1);
+        assert_eq!(same_title(&ids("a b c"), &[], 2), 0);
+    }
 
     #[test]
     fn versions_compare_numerically() {
