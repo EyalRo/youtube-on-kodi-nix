@@ -82,6 +82,15 @@
           module = ./appliance/module.nix;
         };
 
+      # The boot splash: the logo pulses while the machine starts.
+      checks.x86_64-linux.appliance-splash =
+        let pkgs = nixpkgs.legacyPackages.x86_64-linux;
+        in import ./appliance/test-splash.nix {
+          inherit pkgs;
+          ui = pkgs.callPackage ./appliance/ui/package.nix { };
+          modules = [ ./appliance/module.nix ./appliance/kiosk.nix ];
+        };
+
       checks.x86_64-linux.appliance-handoff =
         let pkgs = nixpkgs.legacyPackages.x86_64-linux;
         in import ./appliance/test-handoff.nix {
