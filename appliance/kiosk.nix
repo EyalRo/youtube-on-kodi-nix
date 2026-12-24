@@ -20,15 +20,21 @@ let
     "org.freedesktop.login1.power-off-multiple-sessions"
   ];
 
-  # The Plymouth theme: the logo centred on the UI's background colour.
-  shmetflixTheme = pkgs.runCommand "plymouth-theme-shmetflix" { } ''
+  # The Plymouth theme: the logo centred on the UI's background colour, pulsing gently while the
+  # machine starts: from full opacity to 60% and back every 3 seconds, so it is never far from the
+  # still logo, whenever the UI takes over. To leave the CPU to the boot, only the logo is redrawn,
+  # without its empty margin and at 25 frames a second (Plymouth's default is 50).
+  shmetflixTheme = pkgs.runCommand "plymouth-theme-shmetflix" { nativeBuildInputs = [ pkgs.imagemagick ]; } ''
     d=$out/share/plymouth/themes/shmetflix
     mkdir -p $d
-    cp ${cfg.package}/share/appliance-ui/logo.png $d/logo.png
+    logo=${cfg.package}/share/appliance-ui/logo.png
+    magick $logo -trim $d/logo.png
+    read -r width height < <(magick identify -format '%w %h\n' $logo)
+    read -r left top < <(magick identify -format '%X %Y\n' $d/logo.png) # the margin cut off
     cat > $d/shmetflix.plymouth <<EOF
     [Plymouth Theme]
     Name=Shmetflix
-    Description=The Shmetflix logo on the UI background
+    Description=The Shmetflix logo pulsing on the UI background
     ModuleName=script
 
     [script]
@@ -40,8 +46,18 @@ let
     Window.SetBackgroundBottomColor(0.055, 0.075, 0.094);
     logo = Image("logo.png");
     sprite = Sprite(logo);
-    sprite.SetX(Window.GetWidth() / 2 - logo.GetWidth() / 2);
-    sprite.SetY(Window.GetHeight() / 2 - logo.GetHeight() / 2);
+    sprite.SetX(Window.GetWidth() / 2 - $width / 2 + ''${left#+});
+    sprite.SetY(Window.GetHeight() / 2 - $height / 2 + ''${top#+});
+
+    frame = 0;
+    fun pulse() {
+      sprite.SetOpacity(0.8 + 0.2 * Math.Cos(frame * 2 * Math.Pi / 75));
+      frame++;
+    }
+    if (Plymouth.GetMode() == "boot") {
+      Plymouth.SetRefreshRate(25);
+      Plymouth.SetRefreshFunction(pulse);
+    }
     EOF
   '';
 
