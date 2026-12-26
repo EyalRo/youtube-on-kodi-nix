@@ -1,4 +1,4 @@
-//! Posters for the home rows, decoded off the UI thread.
+//! Posters for the home rows and thumbnails for the pages, decoded off the UI thread.
 //!
 //! Decoding every poster takes a couple of seconds, which used to come before the first frame. Now
 //! only the posters of the tiles that are on the screen at first are decoded before it, on a few
@@ -32,7 +32,7 @@ pub enum Pixels {
 }
 
 impl Pixels {
-    fn into_image(self) -> Image {
+    pub fn into_image(self) -> Image {
         match self {
             Pixels::Rgb(b) => Image::from_rgb8(b),
             Pixels::Rgba(b) => Image::from_rgba8(b),
@@ -117,27 +117,37 @@ pub struct Tally {
     pub missing: usize,
 }
 
-/// Number of the newest background run; an older one stops, as the newer covers what it had left.
-static RUN: AtomicU64 = AtomicU64::new(0);
+/// What a background run is for. A newer run of a kind stops the older one, as it covers what that
+/// had left; a page and the home rows do not stop each other.
+#[derive(Clone, Copy)]
+pub enum For {
+    Home,
+    Page,
+}
 
-/// Get the posters of `ids` on background threads, in order: from disk, or else through `fetch`,
+/// Number of the newest background run of each kind.
+static RUNS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Get the pictures of `ids` on background threads, in order: from disk, or else through `fetch`,
 /// which downloads one into the cache and returns its file. `ready` gets each picture and `end` the
 /// tally, both on the background threads; a run overtaken by a newer one never reaches `end`.
 pub fn decode_later(
+    what: For,
     cache: PathBuf,
     ids: Vec<String>,
     fetch: impl Fn(&str) -> Option<PathBuf> + Send + Sync + 'static,
     ready: impl Fn(String, Pixels) + Send + Sync + 'static,
     end: impl FnOnce(Tally) + Send + 'static,
 ) {
-    let run = RUN.fetch_add(1, Ordering::SeqCst) + 1;
+    let newest = &RUNS[what as usize];
+    let run = newest.fetch_add(1, Ordering::SeqCst) + 1;
     if ids.is_empty() {
         return;
     }
     std::thread::spawn(move || {
         let tally = Mutex::new(Tally::default());
         in_parallel(&ids, |id| {
-            if RUN.load(Ordering::SeqCst) != run {
+            if newest.load(Ordering::SeqCst) != run {
                 return;
             }
             let from_disk = on_disk(&cache, id).and_then(|f| decode(&f).ok());
@@ -157,7 +167,7 @@ pub fn decode_later(
                 ready(id.clone(), p);
             }
         });
-        if RUN.load(Ordering::SeqCst) == run {
+        if newest.load(Ordering::SeqCst) == run {
             end(tally.into_inner().unwrap());
         }
     });
@@ -179,7 +189,7 @@ mod tests {
         image::RgbImage::from_pixel(4, 6, image::Rgb([200, 10, 10])).save_with_format(file, image::ImageFormat::Png).unwrap();
     }
 
-    // One test: runs overtake each other through the shared RUN counter, so they must not overlap.
+    // One test: runs overtake each other through the shared RUNS counters, so they must not overlap.
     #[test]
     fn posters_are_decoded_kept_and_fetched_when_missing() {
         let dir = cache("all");
@@ -195,6 +205,7 @@ mod tests {
         let (end_tx, end_rx) = channel();
         let to = dir.clone();
         decode_later(
+            For::Home,
             dir.clone(),
             vec!["a".into(), "b".into(), "gone".into()],
             move |id| (id == "b").then(|| { let f = to.join("b.png"); png(&f); f }),
@@ -212,6 +223,7 @@ mod tests {
         let (go_tx, go_rx) = channel::<()>();
         let go_rx = Mutex::new(go_rx);
         decode_later(
+            For::Home,
             dir.clone(),
             vec!["slow".into()],
             move |_| { started_tx.send(()).unwrap(); let _ = go_rx.lock().unwrap().recv(); None },
@@ -219,9 +231,27 @@ mod tests {
             move |t| { let _ = end_tx.send(t); },
         );
         started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        decode_later(dir.clone(), Vec::new(), |_| None, |_, _| {}, |_| {});
+        decode_later(For::Home, dir.clone(), Vec::new(), |_| None, |_, _| {}, |_| {});
         go_tx.send(()).unwrap();
         assert!(end_rx.recv_timeout(Duration::from_secs(10)).is_err());
+
+        // A page's run leaves the home rows' run alone.
+        let (end_tx, end_rx) = channel();
+        let (started_tx, started_rx) = channel();
+        let (go_tx, go_rx) = channel::<()>();
+        let go_rx = Mutex::new(go_rx);
+        decode_later(
+            For::Home,
+            dir.clone(),
+            vec!["slow".into()],
+            move |_| { started_tx.send(()).unwrap(); let _ = go_rx.lock().unwrap().recv(); None },
+            |_, _| {},
+            move |t| { let _ = end_tx.send(t); },
+        );
+        started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        decode_later(For::Page, dir.clone(), Vec::new(), |_| None, |_, _| {}, |_| {});
+        go_tx.send(()).unwrap();
+        assert_eq!(end_rx.recv_timeout(Duration::from_secs(10)).unwrap().missing, 1);
         std::fs::remove_dir_all(&dir).ok();
     }
 
