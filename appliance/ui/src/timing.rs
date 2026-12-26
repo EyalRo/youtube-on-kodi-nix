@@ -18,9 +18,10 @@ pub enum Wait {
     CardsReady,
     /// One (re)load of the home rows, until they are on the screen.
     Cards,
-    /// The same (re)load until the last poster is there; those off the screen are decoded after the rows are up.
+    /// The same (re)load, or a page or season, until its last picture is there; those off the screen are
+    /// decoded after the rows or the page are up. `why` tells which.
     Pictures,
-    /// Choosing a show or channel until its page is on the screen.
+    /// Choosing a show or channel until its page is on the screen; its thumbnails follow (`Pictures`).
     Page,
     /// Changing the season tab until its episodes are on the screen.
     Season,

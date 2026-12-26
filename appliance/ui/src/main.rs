@@ -115,24 +115,6 @@ fn get_json(addr: &str, path: &str) -> Result<Value, String> {
     serde_json::from_slice(&body).map_err(|e| format!("{path}: {e}"))
 }
 
-/// Add one picture to what a load did.
-fn count_art(load: &mut timing::Load, started: Instant, found: bool, fetched: bool) {
-    load.art += started.elapsed();
-    match (found, fetched) {
-        (false, _) => load.art_missing += 1,
-        (true, true) => load.art_fetched += 1,
-        (true, false) => load.art_from_disk += 1,
-    }
-}
-
-/// Fetch an image from mediad (`path`) into the cache under `key` and decode it.
-fn load_image(addr: &str, path: &str, key: &str, cache: &Path) -> Option<Image> {
-    let file = fetch_image(addr, path, key, cache)?;
-    Image::load_from_path(&file)
-        .map_err(|e| tracing::warn!(file = %file.display(), error = ?e, "cannot decode an image"))
-        .ok()
-}
-
 /// Fetch an image from mediad (`path`) into the cache under `key`; returns its file.
 fn fetch_image(addr: &str, path: &str, key: &str, cache: &Path) -> Option<PathBuf> {
     let (status, ctype, body) = match get(addr, path) {
@@ -157,7 +139,9 @@ fn fetch_image(addr: &str, path: &str, key: &str, cache: &Path) -> Option<PathBu
         "jpg"
     };
     let file = cache.join(format!("{key}.{ext}"));
-    if let Err(e) = std::fs::write(&file, body) {
+    // Written aside first: a picture cut short by a power-off must not pass for a cached one.
+    let part = file.with_extension("part");
+    if let Err(e) = std::fs::write(&part, body).and_then(|()| std::fs::rename(&part, &file)) {
         tracing::warn!(file = %file.display(), error = %e, "cannot cache an image");
         return None;
     }
@@ -211,24 +195,19 @@ fn load_detail(addr: &str, id: &str) -> Result<Detail, String> {
     })
 }
 
-/// The tiles of one season; thumbnails are fetched now, for just these episodes.
-fn season_tiles(addr: &str, season: &Season, channel_view: bool, cache: &Path, load: &mut timing::Load) -> Vec<EpisodeData> {
-    let _ = std::fs::create_dir_all(cache);
-    season
+/// The tiles of one season, still without thumbnails, and the ids of those that have one, nearest to
+/// episode `ep` first.
+fn season_tiles(season: &Season, channel_view: bool, ep: usize) -> (Vec<EpisodeData>, Vec<String>) {
+    let mut with_art = Vec::new();
+    let tiles = season
         .episodes
         .iter()
-        .map(|e| {
+        .enumerate()
+        .map(|(i, e)| {
             let id = e["id"].as_str().unwrap_or_default();
-            let art = e["has_art"]
-                .as_bool()
-                .unwrap_or(false)
-                .then(|| {
-                    let started = Instant::now();
-                    let art = load_image(addr, &format!("/episodes/{id}/art"), id, cache);
-                    count_art(load, started, art.is_some(), true);
-                    art
-                })
-                .flatten();
+            if e["has_art"].as_bool().unwrap_or(false) {
+                with_art.push((i, id.to_string()));
+            }
             let aired = e["aired"].as_str().unwrap_or_default();
             let number = e["episode"].as_i64().unwrap_or(0);
             let subtitle = if channel_view || number == 0 || number >= 100 {
@@ -243,24 +222,57 @@ fn season_tiles(addr: &str, season: &Season, channel_view: bool, cache: &Path, l
                 id: id.into(),
                 title: e["title"].as_str().unwrap_or_default().into(),
                 subtitle: subtitle.into(),
-                has_art: art.is_some(),
-                art: art.unwrap_or_default(),
+                has_art: false,
+                art: Default::default(),
                 watched: e["watched"].as_bool().unwrap_or(false),
                 progress: if dur > 0.0 { (pos / dur).clamp(0.0, 1.0) as f32 } else { 0.0 },
             }
         })
-        .collect()
+        .collect();
+    with_art.sort_by_key(|(i, _)| i.abs_diff(ep));
+    (tiles, with_art.into_iter().map(|(_, id)| id).collect())
 }
 
-/// Show one season of the page. `wait` is what the viewer is waiting for, since `since`, and `data` the
-/// part of it already spent on mediad's listing.
-fn set_season(ui: &App, addr: &str, detail: &Detail, idx: usize, cache: &Path, wait: timing::Wait, since: Instant, data: Duration) {
+/// Show one season of the page with the focus at episode `ep`. `wait` is what the viewer is waiting
+/// for, since `since`, and `data` the part of it already spent on mediad's listing. The thumbnails
+/// follow in the background, the ones nearest the focus first: a channel can have hundreds.
+fn set_season(ui: &App, addr: &str, detail: &Detail, idx: usize, ep: usize, cache: &Path, wait: timing::Wait, since: Instant, data: Duration) {
     let Some(season) = detail.seasons.get(idx) else { return };
     // A channel's tabs are years (numeric labels); a show's say "Season".
     let channel_view = !season.label.starts_with("Season") && season.label != "Specials";
-    let mut load = timing::Load { why: detail.id.clone(), source: "mediad", rows: 1, cards: season.episodes.len(), data, ..Default::default() };
-    ui.set_episodes(ModelRc::new(VecModel::from(season_tiles(addr, season, channel_view, cache, &mut load))));
-    shown_next_frame(ui, wait, since, load);
+    let load = timing::Load { why: detail.id.clone(), source: "mediad", rows: 1, cards: season.episodes.len(), data, ..Default::default() };
+    let (tiles, with_art) = season_tiles(season, channel_view, ep);
+    ui.set_episodes(ModelRc::new(VecModel::from(tiles)));
+    shown_next_frame(ui, wait, since, load.clone());
+    let _ = std::fs::create_dir_all(cache);
+    let (ready_ui, end_ui) = (ui.as_weak(), ui.as_weak());
+    let (addr, into, begun) = (addr.to_string(), cache.to_path_buf(), Instant::now());
+    let load = timing::Load { cards: with_art.len(), ..load };
+    pictures::decode_later(
+        pictures::For::Page,
+        cache.to_path_buf(),
+        with_art,
+        move |id| fetch_image(&addr, &format!("/episodes/{id}/art"), id, &into),
+        move |id, pixels| {
+            let _ = ready_ui.upgrade_in_event_loop(move |ui| show_thumbnail(&ui, &id, pixels));
+        },
+        move |t| {
+            let load = timing::Load { art: begun.elapsed(), art_from_disk: t.from_disk, art_fetched: t.fetched, art_missing: t.missing, ..load };
+            let _ = end_ui.upgrade_in_event_loop(move |ui| shown_next_frame(&ui, timing::Wait::Pictures, since, load));
+        },
+    );
+}
+
+/// Give a thumbnail that has just been decoded to its episode, if that is still on the page. It goes
+/// away with the page: kept like the posters, every page ever opened would stay in memory.
+fn show_thumbnail(ui: &App, id: &str, pixels: pictures::Pixels) {
+    let episodes = ui.get_episodes();
+    let found = episodes.iter().enumerate().find(|(_, e)| e.id == id);
+    if let Some((i, mut e)) = found {
+        e.art = pixels.into_image();
+        e.has_art = true;
+        episodes.set_row_data(i, e);
+    }
 }
 
 /// Open the page for a show or channel at the given season and episode.
@@ -285,7 +297,7 @@ fn open_detail(ui: &App, addr: &str, id: &str, season: usize, ep: usize, cache: 
         detail.seasons.iter().map(|s| SharedString::from(s.label.as_str())).collect::<Vec<_>>(),
     )));
     ui.set_sel_season(season as i32);
-    set_season(ui, addr, &detail, season, cache, timing::Wait::Page, since, data);
+    set_season(ui, addr, &detail, season, ep, cache, timing::Wait::Page, since, data);
     let eps = ui.get_episodes().row_count();
     applog::debug!(%id, season, ep, episodes = eps, "page contents set");
     ui.set_sel_ep(ep.min(eps.saturating_sub(1)) as i32);
@@ -532,6 +544,7 @@ fn set_rows(ui: &App, loaded: Rows) {
     let begun = Instant::now();
     let into = cache.clone();
     pictures::decode_later(
+        pictures::For::Home,
         cache,
         later,
         // Rows from the cache alone download nothing; the live ones that follow do.
@@ -1362,7 +1375,7 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_season_changed(move |idx| {
             let Some(ui) = weak.upgrade() else { return };
             if let Some(d) = page.borrow().as_ref() {
-                set_season(&ui, &mediad, d, idx as usize, &cache_dir, timing::Wait::Season, Instant::now(), Duration::ZERO);
+                set_season(&ui, &mediad, d, idx as usize, 0, &cache_dir, timing::Wait::Season, Instant::now(), Duration::ZERO);
                 ui.set_sel_ep(0);
             }
         });
@@ -1565,6 +1578,23 @@ fn main() -> Result<(), slint::PlatformError> {
 }
 
 static LAUNCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+mod page_tests {
+    use super::*;
+
+    #[test]
+    fn thumbnails_nearest_the_focus_come_first() {
+        let episodes = (0..6).map(|i| serde_json::json!({ "id": format!("e{i}"), "has_art": i != 2 })).collect();
+        let season = Season { label: "2026".into(), episodes };
+        let (tiles, with_art) = season_tiles(&season, true, 3);
+        assert_eq!(tiles.len(), 6);
+        // The page opens without them: nothing is fetched or decoded before it is shown.
+        assert!(tiles.iter().all(|t| !t.has_art));
+        assert_eq!(with_art, ["e3", "e4", "e1", "e5", "e0"]);
+        assert_eq!(season_tiles(&season, true, 0).1, ["e0", "e1", "e3", "e4", "e5"]);
+    }
+}
 
 #[cfg(test)]
 mod update_tests {
