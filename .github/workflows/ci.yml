@@ -4,8 +4,8 @@ on:
   pull_request:
 
 jobs:
-  # Compile the appliance here, once, and publish it as the `latest` release; the NUC fetches
-  # these binaries (appliance/prebuilt.nix) instead of building from source.
+  # Compile the appliance here, once, and publish it as the `v<version>` and rolling `latest`
+  # releases; the NUC fetches these binaries (appliance/prebuilt.nix) instead of building from source.
   release:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
@@ -54,10 +54,25 @@ jobs:
           tar -C dist -czf appliance-x86_64-linux.tar.gz appliance
           # The version the UI compares itself against (see services.media-appliance.updateCheck).
           sed -n 's/^version = "\(.*\)"/\1/p' appliance/Cargo.toml | head -n1 > VERSION
+      # A permanent download per version, for flakes to lock: `latest` below is replaced on every
+      # push, which breaks a locked hash. Never overwritten, so a push that does not bump the
+      # version only updates `latest`. `--latest=false` leaves GitHub's "latest release" mark, which
+      # updateCheck.url follows, on the rolling release.
+      - name: Publish as `v<version>`
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="v$(cat VERSION)"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "$tag is already published, leaving it as it is."
+          else
+            gh release create "$tag" appliance-x86_64-linux.tar.gz VERSION --target "$GITHUB_SHA" \
+              --latest=false --title "$tag" --notes "Appliance binaries built from $GITHUB_SHA."
+          fi
       - name: Publish as `latest`
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release delete latest --cleanup-tag --yes || true
           gh release create latest appliance-x86_64-linux.tar.gz VERSION --target "$GITHUB_SHA" \
-            --title "latest" --notes "Appliance binaries built from $GITHUB_SHA."
+            --latest --title "latest" --notes "Appliance binaries built from $GITHUB_SHA."
