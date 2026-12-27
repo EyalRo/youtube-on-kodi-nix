@@ -127,11 +127,12 @@ pub fn run(
     let mut last_report: Option<Instant> = None;
     let mut load_error: Option<String> = None;
     let mut play = play.clone();
-    // The episode on offer, until its file is loaded, and since when.
-    let mut next: Option<(Play, Instant)> = None;
+    // The episode on offer, until its file is loaded, and since when; no time once mpv has begun to
+    // open it, which takes as long as the NAS needs to wake up.
+    let mut next: Option<(Play, Option<Instant>)> = None;
 
     while load_error.is_none() {
-        if next.as_ref().is_some_and(|(_, since)| since.elapsed() > NEXT_LIMIT) {
+        if next.as_ref().is_some_and(|(_, since)| since.is_some_and(|t| t.elapsed() > NEXT_LIMIT)) {
             tracing::warn!("the overlay did not start the next episode; stopping");
             next = None;
             if let Err(e) = handler.command(&["quit"]) {
@@ -158,12 +159,19 @@ pub fn run(
                     last_report = Some(Instant::now());
                 }
             }
+            Some(Event::StartFile) => {
+                if let Some((_, since)) = next.as_mut() {
+                    *since = None;
+                }
+            }
             Some(Event::FileLoaded) => {
                 tracing::info!("file loaded");
                 if let Some((p, _)) = next.take() {
                     tracing::info!(id = %p.id, title = %p.title, resume = p.resume_position, "the next episode plays");
                     play = p;
                     (fin, have_position, last_report) = (ipc::Final::default(), false, None);
+                    // Its length may have been announced before this event, and is not again.
+                    fin.duration = handler.get_property::<f64>("duration").unwrap_or(0.0);
                 }
                 // Keep the window up between two episodes: the overlay needs it, and the UI behind
                 // it must not show through.
@@ -188,7 +196,7 @@ pub fn run(
                         match offer(&mut handler, &up) {
                             Ok(()) => {
                                 tracing::info!(id = %up.play.id, label = %up.label, "offering the next episode");
-                                next = Some((up.play, Instant::now()));
+                                next = Some((up.play, Some(Instant::now())));
                                 continue;
                             }
                             Err(e) => tracing::warn!(error = %e, "cannot offer the next episode"),

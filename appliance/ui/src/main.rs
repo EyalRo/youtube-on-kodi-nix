@@ -565,7 +565,7 @@ fn tile_data(it: &Value, row_id: &str, art: Option<Image>) -> TileData {
 fn follow_focus(old: &[(String, Vec<String>)], new: &[(String, Vec<String>)], row: i32, col: i32) -> (i32, i32) {
     let Some((id, titles)) = usize::try_from(row).ok().and_then(|r| old.get(r)) else { return (row, col) };
     let Some(to) = new.iter().position(|(n, _)| n == id) else {
-        return ((row).min(new.len() as i32 - 1).max(0), 0);
+        return (row.min(new.len() as i32 - 1).max(0), 0);
     };
     let title = titles.get(col as usize);
     let same = new[to].1.iter().position(|t| Some(t) == title);
@@ -908,6 +908,9 @@ fn choose_match(ui: &App, mediad: &str, cache: &Path, choice: &Value) {
                 Ok(v) => v,
                 Err(e) => {
                     tracing::warn!(%id, error = %e, "cannot change the match");
+                    if ui.get_info_id() != id {
+                        return;
+                    }
                     ui.set_match_note("The match could not be changed. Select Search again to try once more.".into());
                     ui.set_match_sel(0);
                     return;
