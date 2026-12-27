@@ -574,6 +574,25 @@ impl Store {
         }
     }
 
+    /// The episode that comes after this one in its show, and its label ("S1 E3"), whether or not it was
+    /// watched before. None after the last one, and for anything that is not an episode of a show (a
+    /// channel's videos do not follow each other).
+    pub fn episode_after(&self, id: &str) -> Result<Option<(PlayInfo, String)>, StoreError> {
+        let show: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT e.item_id FROM episodes e JOIN entries i ON i.id = e.item_id WHERE e.id = ?1 AND i.kind = 'show'",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(show) = show else { return Ok(None) };
+        let episodes = self.played_episodes(Some(&show))?.remove(&show).unwrap_or_default();
+        let Some(at) = episodes.iter().position(|e| e.id == id) else { return Ok(None) };
+        let Some(next) = episodes[at + 1..].iter().find(|e| follows(&episodes[at], e)) else { return Ok(None) };
+        Ok(self.play_info(&next.id)?.map(|p| (p, episode_label(next.season, next.episode))))
+    }
+
     /// Record how far playback got. At 90% the item counts as watched and resume resets.
     pub fn save_progress(
         &mut self,
@@ -993,6 +1012,32 @@ mod tests {
         played_at(&mut s, "e-2", 1200.0, 100);
         assert_eq!(under_way(&s)[0].0, "e-3");
         assert_eq!(s.play_info("s-1").unwrap().unwrap().id, "e-3");
+    }
+
+    #[test]
+    fn episodes_follow_each_other_across_seasons_but_not_out_of_the_show() {
+        let mut s = Store::open_in_memory().unwrap();
+        let mut sc = scan();
+        sc.episodes.extend([
+            ep("e-1b", "s-1", 1, 1, "2024-01-01"), // another file of episode 1
+            ep("e-4", "s-1", 2, 1, "2024-04-01"),
+            ep("e-0", "s-1", 0, 1, "2024-04-01"),
+        ]);
+        s.apply_scan(&sc).unwrap();
+        let after = |s: &Store, id: &str| s.episode_after(id).unwrap().map(|(p, label)| (p.id, label));
+        let is = |id: &str, label: &str| Some((id.to_string(), label.to_string()));
+        assert_eq!(after(&s, "e-1"), is("e-2", "S1 E2"), "not the same episode again");
+        assert_eq!(after(&s, "e-3"), is("e-4", "S2 E1"));
+        assert_eq!(after(&s, "e-4"), None);
+        assert_eq!(after(&s, "e-0"), None, "season 1 does not follow the specials");
+        for other in ["e-c1", "m-1", "s-1", "nope"] {
+            assert_eq!(after(&s, other), None, "{other}");
+        }
+        // One left half-way resumes there; one watched before plays again from the start.
+        s.save_progress("e-2", 300.0, 1200.0).unwrap();
+        assert_eq!(s.episode_after("e-1").unwrap().unwrap().0.resume_position, 300.0);
+        s.save_progress("e-2", 1200.0, 1200.0).unwrap();
+        assert_eq!(s.episode_after("e-1").unwrap().unwrap().0.resume_position, 0.0);
     }
 
     #[test]

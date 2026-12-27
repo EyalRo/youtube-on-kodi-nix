@@ -194,6 +194,7 @@ pub fn router(state: AppState) -> Router {
         .route("/rows/{id}", get(row))
         .route("/items/{id}", get(item))
         .route("/items/{id}/play", get(play))
+        .route("/items/{id}/next", get(next))
         .route("/items/{id}/progress", post(progress))
         .route("/items/{id}/played", post(played))
         .route("/items/{id}/watched", get(watched_status).post(watched))
@@ -262,10 +263,24 @@ async fn play(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Js
         .ok_or_else(|| not_found("item"))?;
     tracing::info!(id = %p.id, asked_for = %id, kind = p.kind, resume = p.resume_position, "play requested");
     applog::debug!(path = %p.path.display(), title = %p.title, "play resolved");
-    Ok(Json(json!({
+    Ok(Json(play_json(&p)))
+}
+
+fn play_json(p: &store::PlayInfo) -> Value {
+    json!({
         "id": p.id, "kind": p.kind, "title": p.title, "path": p.path,
         "resume_position": p.resume_position, "system": p.system,
-    })))
+    })
+}
+
+/// What plays after an episode, for the player: `next` as `/items/{id}/play` gives it, and its
+/// `label` ("S1 E3"). `next` is null after the last episode and for anything but a show's episode.
+async fn next(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    let next = s.store.lock().expect("store lock poisoned").episode_after(&id)?;
+    Ok(Json(match next {
+        Some((p, label)) => json!({ "next": play_json(&p), "label": label }),
+        None => json!({ "next": null }),
+    }))
 }
 
 #[derive(Deserialize)]

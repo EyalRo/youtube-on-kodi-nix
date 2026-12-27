@@ -5,6 +5,9 @@
 -- playback. Play mode (video playing): no overlay but a progress bar for a couple of seconds
 -- after a seek; Back asks whether to stop. Settings pick the audio and subtitle track.
 --
+-- When an episode has ended the player sends `up-next` with the episode that follows: the overlay
+-- counts down, then plays it in the same window.
+--
 -- Remote buttons arrive from the player as `script-message-to pausemenu key <name>` (see
 -- keys.rs), because the player reads the input devices itself; mpv hears no keyboard. So this
 -- script owns what each button does, in the overlay and out of it.
@@ -29,7 +32,7 @@ local LANGS = {
 
 local CHANNELS = { [1] = "mono", [2] = "stereo", [6] = "5.1", [8] = "7.1" }
 
--- hidden | bar (after a seek) | paused | menu | list | confirm (really stop?)
+-- hidden | bar (after a seek) | paused | menu | list | confirm (really stop?) | next (episode)
 local mode = "hidden"
 local settings_focus = false
 local menu_cursor = 1
@@ -37,6 +40,9 @@ local list_kind, list_items, list_cursor, list_top
 local confirm_cursor, confirm_was_playing
 local NO_CONFIRM_LAST = 60 -- seconds from the end where Back stops without asking
 local bar_timer
+local COUNTDOWN = 10 -- seconds until the next episode plays by itself
+local upcoming -- the next episode: label, title, path, start, left (seconds), cursor
+local next_timer
 
 local function esc(s)
     return (tostring(s):gsub("\\", "\\\239\187\191"):gsub("{", "\\{"):gsub("\n", " "))
@@ -219,6 +225,23 @@ local function draw_confirm()
     text(x + 40, y + 440, 24, "OK choose    Back keep watching", "B0B0B0", 4)
 end
 
+local function draw_next()
+    local x, y, w = draw_panel("Up next")
+    text(x + 40, y + 84, 30, upcoming.label)
+    text(x + 40, y + 124, 34, clip(upcoming.title, 34))
+    local width = w - 80
+    rect(x + 40, y + 180, width, 8, TRACK)
+    rect(x + 40, y + 180, math.floor(width * (COUNTDOWN - upcoming.left) / COUNTDOWN), 8, ACCENT)
+    for i, label in ipairs({ "Play now", "Stop" }) do
+        local ry = y + 230 + (i - 1) * 80
+        if i == upcoming.cursor then
+            rect(x + 20, ry - 8, w - 40, 64, ACCENT)
+        end
+        text(x + 40, ry + 24, 30, label, i == upcoming.cursor and "000000" or "FFFFFF", 4)
+    end
+    text(x + 40, y + 440, 24, "Plays in " .. upcoming.left .. " s    OK choose    Back stop", "B0B0B0", 4)
+end
+
 local VISIBLE = 7
 
 local function draw_list()
@@ -255,6 +278,8 @@ local function render()
     elseif mode == "confirm" then
         draw_bar(true)
         draw_confirm()
+    elseif mode == "next" then
+        draw_next()
     end
     mp.set_osd_ass(W, H, table.concat(ass, "\n"))
 end
@@ -377,6 +402,52 @@ local function confirm_key(name)
     end
 end
 
+-- The next episode -------------------------------------------------------------------------
+
+local function stop_countdown()
+    if next_timer then
+        next_timer:kill()
+        next_timer = nil
+    end
+end
+
+local function play_upcoming()
+    stop_countdown()
+    local e = upcoming
+    set_mode("hidden")
+    -- These two were set for the episode before; a subtitle delay fitted that file only.
+    mp.set_property("start", e.start > 0 and tostring(e.start) or "none")
+    mp.set_property("force-media-title", e.title)
+    mp.set_property_number("sub-delay", 0)
+    mp.commandv("loadfile", e.path, "replace")
+end
+
+local function next_key(name)
+    if name == "up" or name == "down" or name == "left" or name == "right" then
+        upcoming.cursor = 3 - upcoming.cursor
+        render()
+    elseif name == "back" or (name == "ok" and upcoming.cursor == 2) then
+        stop_countdown()
+        mp.commandv("quit")
+    elseif name == "ok" or name == "playpause" then
+        play_upcoming()
+    end
+end
+
+mp.register_script_message("up-next", function(label, title, path, start)
+    stop_countdown()
+    upcoming = { label = label, title = title, path = path, start = tonumber(start) or 0, left = COUNTDOWN, cursor = 1 }
+    set_mode("next")
+    next_timer = mp.add_periodic_timer(1, function()
+        upcoming.left = upcoming.left - 1
+        if upcoming.left <= 0 then
+            play_upcoming()
+        else
+            render()
+        end
+    end)
+end)
+
 local function seek(secs)
     mp.commandv("seek", tostring(secs), "relative")
     if mode ~= "paused" then
@@ -435,6 +506,8 @@ mp.register_script_message("key", function(name)
         list_key(name)
     elseif mode == "confirm" then
         confirm_key(name)
+    elseif mode == "next" then
+        next_key(name)
     else
         playback_key(name)
     end
@@ -442,8 +515,8 @@ end)
 
 mp.observe_property("pause", "bool", function(_, paused)
     settings_focus = false
-    if paused and mode == "confirm" then
-        return -- the pause the dialog itself asked for
+    if (paused and mode == "confirm") or mode == "next" then
+        return -- the pause the dialog itself asked for; between episodes nothing plays
     end
     set_mode(paused and "paused" or "hidden")
 end)
