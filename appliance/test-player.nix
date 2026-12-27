@@ -9,7 +9,7 @@ pkgs.testers.runNixOSTest {
   nodes.machine = { pkgs, ... }: {
     imports = [ module ];
     environment.systemPackages = [ appliance pkgs.mpv pkgs.ffmpeg pkgs.socat pkgs.jq pkgs.sqlite ];
-    systemd.tmpfiles.rules = [ "d /media/movies 0755 root root -" ];
+    systemd.tmpfiles.rules = [ "d /media/movies 0755 root root -" "d /media/tv 0755 root root -" ];
     services.media-appliance = {
       enable = true;
       package = appliance;
@@ -90,6 +90,27 @@ pkgs.testers.runNixOSTest {
         state = machine.succeed(f"sqlite3 /persist/mediad/mediad.sqlite \"select watched, position from play_state where id='{short_id}'\"").strip()
         assert state == "1|0.0", state
         assert api(f"/items/{short_id}/play")["resume_position"] == 0
+
+    with subtest("the next episode plays after the countdown, and Back during it stops"):
+        d = "/media/tv/Gamma (2020)"
+        machine.succeed(f"mkdir -p '{d}'")
+        for n in (1, 2):
+            machine.succeed(f"ffmpeg -loglevel error -f lavfi -i testsrc=size=160x120:rate=5 -t 4 -c:v libx264 -preset ultrafast '{d}/Gamma - S01E0{n} - Part.mkv'")
+        machine.succeed(f"curl -sf -XPOST {API}/rescan")
+        show = api("/rows/tvshows")["items"][0]["id"]
+        one, two = [e["id"] for e in api(f"/items/{show}")["episodes"]]
+        # 4 s, the 10 s countdown, 4 s, and the end: nothing follows the second one.
+        machine.succeed(f"timeout 90 play {one} >/tmp/play.log 2>&1")
+        assert "the next episode plays" in machine.succeed("cat /tmp/play.log")
+        watched = [e["watched"] for e in api(f"/items/{show}")["episodes"]]
+        assert watched == [True, True], watched
+        machine.succeed(f"curl -sf -XPOST '{API}/items/{show}/watched?watched=false'")
+        sock = start_play(one)
+        machine.wait_until_succeeds("grep -q 'offering the next episode' /tmp/play.log", timeout=30)
+        assert api("/rows/continue")["items"][0]["up_next"]["id"] == two
+        mpv(sock, "script-message-to", "pausemenu", "key", "back")
+        stopped()
+        assert [e["watched"] for e in api(f"/items/{show}")["episodes"]] == [True, False]
 
     with subtest("a game launches RetroArch with the DRM config, and Qt needs no display"):
         machine.succeed("mkdir -p /media/roms/snes /cores")

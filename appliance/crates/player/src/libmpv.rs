@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use mpv::{EndFileReason, Event, Format, MpvHandlerBuilder};
 
-use crate::{Config, Play, PlayError, ipc};
+use crate::{Config, Play, PlayError, UpNext, ipc};
 
 // The `mpv` crate (0.2.3) wraps the C API but does not re-export `mpv_request_log_messages`;
 // declare it here so we can ask libmpv to deliver its diagnostics as LogMessage events.
@@ -24,16 +24,33 @@ unsafe extern "C" {
     fn mpv_request_log_messages(ctx: *mut std::ffi::c_void, min_level: *const std::os::raw::c_char) -> std::os::raw::c_int;
 }
 
-/// Follow playback in-process and return where it stood when it shut down. `on_progress`
-/// is called at most once per `interval` once a real position is known (the same rule the
-/// old `ipc::monitor` applied over the socket).
+/// How long the overlay may take to start the next episode: its countdown (10 s) and some slack.
+/// After that it is not running, and nothing else would ever end the player.
+const NEXT_LIMIT: Duration = Duration::from_secs(20);
+
+/// Have the overlay script (`pausemenu.lua`) offer the next episode. It counts down, loads the file
+/// itself, or quits when the viewer has had enough. Addressed to the script: a message to every
+/// client would come back to us as an event the `mpv` crate does not implement (it panics).
+fn offer(handler: &mut mpv::MpvHandler, next: &UpNext) -> Result<(), String> {
+    let start = next.play.resume_position.to_string();
+    let path = next.play.path.to_str().ok_or("its path is not valid UTF-8")?;
+    handler
+        .command(&["script-message-to", "pausemenu", "up-next", &next.label, &next.play.title, path, &start])
+        .map_err(|e| e.to_string())
+}
+
+/// Follow playback in-process and return what played last and where it stood when it shut down.
+/// `on_progress` (with the id of what plays) is called at most once per `interval` once a real
+/// position is known (the same rule the old `ipc::monitor` applied over the socket). At the end of
+/// a file `on_end` says what plays next, if anything.
 pub fn run(
     cfg: &Config,
     play: &Play,
     socket: &Path,
     interval: Duration,
-    mut on_progress: impl FnMut(f64, f64),
-) -> Result<ipc::Final, PlayError> {
+    on_progress: impl Fn(&str, f64, f64),
+    on_end: impl Fn(&Play, ipc::Final) -> Option<UpNext>,
+) -> Result<(Play, ipc::Final), PlayError> {
     // libmpv parses option values with the C locale; without this, `--start=125.5` and
     // friends would be mis-parsed on a locale whose decimal separator is not '.'.
     // This is single-threaded at this point; safe here.
@@ -109,11 +126,23 @@ pub fn run(
     let mut have_position = false;
     let mut last_report: Option<Instant> = None;
     let mut load_error: Option<String> = None;
+    let mut play = play.clone();
+    // The episode on offer, until its file is loaded, and since when.
+    let mut next: Option<(Play, Instant)> = None;
 
     while load_error.is_none() {
+        if next.as_ref().is_some_and(|(_, since)| since.elapsed() > NEXT_LIMIT) {
+            tracing::warn!("the overlay did not start the next episode; stopping");
+            next = None;
+            if let Err(e) = handler.command(&["quit"]) {
+                load_error = Some(format!("cannot quit: {e}"));
+            }
+        }
         match handler.wait_event(0.05) {
             Some(Event::PropertyChange { name, change, .. }) => {
                 match (name, change) {
+                    // Between two files nothing plays: the ended one must not be reported again.
+                    _ if next.is_some() => continue,
                     ("time-pos", Format::Double(p)) => {
                         fin.position = p;
                         have_position = true;
@@ -125,11 +154,25 @@ pub fn run(
                     && have_position
                     && fin.duration > 0.0
                 {
-                    on_progress(fin.position, fin.duration);
+                    on_progress(&play.id, fin.position, fin.duration);
                     last_report = Some(Instant::now());
                 }
             }
-            Some(Event::FileLoaded) => tracing::info!("file loaded"),
+            Some(Event::FileLoaded) => {
+                tracing::info!("file loaded");
+                if let Some((p, _)) = next.take() {
+                    tracing::info!(id = %p.id, title = %p.title, resume = p.resume_position, "the next episode plays");
+                    play = p;
+                    (fin, have_position, last_report) = (ipc::Final::default(), false, None);
+                }
+                // Keep the window up between two episodes: the overlay needs it, and the UI behind
+                // it must not show through.
+                if play.kind == "episode"
+                    && let Err(e) = handler.set_property("force-window", "yes")
+                {
+                    tracing::warn!(error = %e, "cannot keep the window for the next episode");
+                }
+            }
             Some(Event::LogMessage { prefix, level, text, .. }) => {
                 // mpv's own diagnostics are the only way to see why a load failed; log
                 // them at info so they survive into the journal even in a release build.
@@ -141,6 +184,16 @@ pub fn run(
                 Ok(EndFileReason::MPV_END_FILE_REASON_EOF) => {
                     tracing::info!("end of file reached");
                     fin.finished = true;
+                    if let Some(up) = on_end(&play, fin) {
+                        match offer(&mut handler, &up) {
+                            Ok(()) => {
+                                tracing::info!(id = %up.play.id, label = %up.label, "offering the next episode");
+                                next = Some((up.play, Instant::now()));
+                                continue;
+                            }
+                            Err(e) => tracing::warn!(error = %e, "cannot offer the next episode"),
+                        }
+                    }
                     // idle=yes means mpv stays alive after the file ends; quit so the
                     // process can finish and report the watched state.
                     if let Err(e) = handler.command(&["quit"]) {
@@ -172,6 +225,6 @@ pub fn run(
             tracing::error!(id = %play.id, path = %play.path.display(), error = %e, "playback failed");
             Err(PlayError::Launch(e))
         }
-        None => Ok(fin),
+        None => Ok((play, fin)),
     }
 }

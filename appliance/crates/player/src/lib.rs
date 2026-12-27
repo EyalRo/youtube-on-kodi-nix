@@ -274,6 +274,31 @@ pub fn retroarch_args(cfg: &Config, play: &Play, overrides: &Path) -> Result<Vec
     ])
 }
 
+/// The episode after the one that has just ended, and its label ("S1 E3").
+#[derive(Debug, Clone, PartialEq)]
+pub struct UpNext {
+    pub play: Play,
+    pub label: String,
+}
+
+/// Ask mediad what plays after `play`. Trouble asking only means that playback ends here.
+fn up_next(cfg: &Config, play: &Play) -> Option<UpNext> {
+    if play.kind != "episode" {
+        return None;
+    }
+    let reply = http::get_json(&cfg.mediad, &format!("/items/{}/next", play.id))
+        .map_err(|e| tracing::warn!(id = %play.id, error = %e, "cannot ask what plays next"))
+        .ok()?;
+    if reply["next"].is_null() {
+        tracing::info!(id = %play.id, "nothing plays next");
+        return None;
+    }
+    let next = Play::from_json(&reply["next"])
+        .map_err(|e| tracing::warn!(id = %play.id, error = %e, "cannot read what plays next"))
+        .ok()?;
+    Some(UpNext { play: next, label: reply["label"].as_str().unwrap_or_default().to_string() })
+}
+
 fn progress_body(position: f64, duration: f64) -> Value {
     json!({ "position": position, "duration": duration })
 }
@@ -295,18 +320,23 @@ fn run_mpv(cfg: &Config, play: &Play) -> Result<(), PlayError> {
     std::fs::write(&script, PAUSE_MENU)
         .map_err(|e| PlayError::Launch(format!("cannot write {}: {e}", script.display())))?;
     tracing::info!(id = %play.id, "libmpv playing in-process");
-    let fin = libmpv::run(cfg, play, &socket, cfg.progress_interval, |pos, dur| {
-        applog::debug!(id = %play.id, position = pos, duration = dur, "reporting progress");
-        if let Err(e) = http::post_json(
-            &cfg.mediad,
-            &format!("/items/{}/progress", play.id),
-            &progress_body(pos, dur),
-        ) {
+    let save = |id: &str, pos: f64, dur: f64| {
+        applog::debug!(%id, position = pos, duration = dur, "reporting progress");
+        if let Err(e) = http::post_json(&cfg.mediad, &format!("/items/{id}/progress"), &progress_body(pos, dur)) {
             tracing::warn!(error = %e, "could not save progress");
         }
+    };
+    let ended = libmpv::run(cfg, play, &socket, cfg.progress_interval, save, |play, fin| {
+        // The episode counts as watched now, however the wait for the next one ends.
+        let next = up_next(cfg, play)?;
+        if let Some((pos, dur)) = final_report(fin) {
+            save(&play.id, pos, dur);
+        }
+        Some(next)
     });
     let _ = std::fs::remove_file(&script);
-    let fin = fin?;
+    // What played last: `play`, or an episode that followed it.
+    let (play, fin) = ended?;
     tracing::info!(id = %play.id, position = fin.position, duration = fin.duration, finished = fin.finished, "playback ended");
     // The UI test and dashboards key on the "mpv exited ... exit status: 0" line the
     // external-binary player emitted; keep the same contract now that libmpv runs in-process.
@@ -670,6 +700,24 @@ mod tests {
             Play::from_json(&json!({"id":"x"})),
             Err(PlayError::Reply("kind"))
         ));
+    }
+
+    /// The overlay script against a stand-in for mpv: what the buttons do while the next episode waits.
+    #[test]
+    fn the_overlay_counts_down_to_the_next_episode() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("pausemenu.lua");
+        std::fs::write(&script, PAUSE_MENU).unwrap();
+        let test = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/upnext.lua");
+        let Some(lua) = ["lua5.2", "lua52", "lua", "luajit"]
+            .into_iter()
+            .find(|l| Command::new(l).arg("-v").output().is_ok())
+        else {
+            eprintln!("skipped: no Lua interpreter here");
+            return;
+        };
+        let out = Command::new(lua).arg(&test).arg(&script).output().unwrap();
+        assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     }
 
     #[test]

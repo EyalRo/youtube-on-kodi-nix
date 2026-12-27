@@ -158,6 +158,13 @@ async fn play_and_progress() {
     let (_, p) = json_of(&app, "GET", &format!("/items/{show}/play"), None).await;
     assert!(p["path"].as_str().unwrap().ends_with("Show S01E02.mkv"));
 
+    // The player asks what follows the episode; nothing follows the last one.
+    let (s, n) = json_of(&app, "GET", &format!("/items/{ep}/next"), None).await;
+    assert_eq!((s, &n["next"]["id"], n["label"].as_str()), (StatusCode::OK, &p["id"], Some("S1 E2")));
+    let last = p["id"].as_str().unwrap();
+    let (s, n) = json_of(&app, "GET", &format!("/items/{last}/next"), None).await;
+    assert_eq!((s, &n["next"]), (StatusCode::OK, &Value::Null));
+
     // Under way: the show is on Continue Watching, with the episode that plays next.
     let (_, rows) = json_of(&app, "GET", "/rows", None).await;
     assert_eq!(rows["rows"][0]["id"], "continue");
