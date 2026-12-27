@@ -4,7 +4,8 @@
 //! movies on iTunes and shows on TVmaze (no keys; TMDB first when a key is given), games in the libretro thumbnail repository
 //! (no key). A hit is stored as `<cache>/<item id>.<ext>`, a miss as an empty
 //! `<cache>/<item id>.miss` so it is not retried for a week. mediad picks the cache up on its
-//! next scan, which `run` asks for when anything new arrived.
+//! next scan, which `run` asks for when anything new arrived. What movies and shows are about
+//! (summary, cast, rating) is looked up too: see `details`.
 //!
 //! Network access goes through `curl` (a request's URL and credentials are handed over on
 //! stdin, so keys never show up in the process list).
@@ -17,12 +18,14 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
 
+pub mod details;
+
 const RETRY_MISSES_AFTER: Duration = Duration::from_secs(7 * 24 * 3600);
 
 pub struct Config {
     pub mediad: String,
     pub cache: PathBuf,
-    /// TMDB v3 API key or v4 read token; `None` skips movies and shows.
+    /// TMDB v3 API key or v4 read token; without one the sources that need none are asked.
     pub tmdb_key: Option<String>,
     /// Stop after this many lookups per run; 0 means no limit.
     pub max_lookups: usize,
@@ -38,12 +41,43 @@ pub struct Item {
     pub has_art: bool,
 }
 
+impl Item {
+    /// An item as mediad serves it.
+    pub fn from_json(i: &Value) -> Item {
+        let (title, title_year) = split_year(i["title"].as_str().unwrap_or_default());
+        let kind = i["kind"].as_str().unwrap_or_default().to_string();
+        // A show's date is its newest episode's, which says nothing about the year it started.
+        let date = if kind == "show" { None } else { i["date"].as_str() };
+        Item {
+            id: i["id"].as_str().unwrap_or_default().to_string(),
+            kind,
+            title,
+            year: title_year.or_else(|| date.and_then(|d| d.get(..4)).map(str::to_string)),
+            system: i["system"].as_str().map(str::to_string),
+            has_art: !i["art"].is_null(),
+        }
+    }
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Summary {
     pub wanted: usize,
     pub fetched: usize,
     pub missed: usize,
     pub failed: usize,
+}
+
+/// The TMDB key in a file; None without one. The variable names the file, so the key itself is in no
+/// environment or process list.
+pub fn tmdb_key(file_variable: &str) -> Option<String> {
+    let file = std::env::var(file_variable).ok().filter(|p| !p.is_empty())?;
+    match std::fs::read_to_string(&file) {
+        Ok(k) => Some(k.trim().to_string()).filter(|k| !k.is_empty()),
+        Err(e) => {
+            tracing::warn!(%file, error = %e, "cannot read the TMDB key; going on without it");
+            None
+        }
+    }
 }
 
 // ---- pure helpers -------------------------------------------------------------------------
@@ -143,12 +177,13 @@ pub fn best_thumbnail(listing: &[String], title: &str) -> Option<String> {
         .cloned()
 }
 
-/// `poster_path` of the first search result that has one.
-pub fn tmdb_poster(body: &Value) -> Option<String> {
-    body["results"]
-        .as_array()?
-        .iter()
-        .find_map(|r| r["poster_path"].as_str().map(str::to_string))
+/// `poster_path` of the first search result with this title that has one, else of the first result
+/// that has one.
+pub fn tmdb_poster(body: &Value, title: &str) -> Option<String> {
+    let results = body["results"].as_array()?;
+    let named = |r: &&Value| [&r["title"], &r["name"]].iter().any(|n| n.as_str().is_some_and(|n| same_title(n, title)));
+    let poster = |r: &Value| r["poster_path"].as_str().map(str::to_string);
+    results.iter().filter(named).find_map(poster).or_else(|| results.iter().find_map(poster))
 }
 
 /// Letters-and-digits key for comparing titles across sources ("Alien: Earth" == "Alien - Earth").
@@ -205,12 +240,17 @@ fn cache_hit(cache: &Path, id: &str) -> bool {
         .any(|e| cache.join(format!("{id}.{e}")).exists())
 }
 
-fn recent_miss(cache: &Path, id: &str) -> bool {
-    std::fs::metadata(cache.join(format!("{id}.miss")))
+/// Whether the file exists and was written less than `limit` ago.
+fn age_under(file: &Path, limit: Duration) -> bool {
+    std::fs::metadata(file)
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| SystemTime::now().duration_since(t).ok())
-        .is_some_and(|age| age < RETRY_MISSES_AFTER)
+        .is_some_and(|age| age < limit)
+}
+
+fn recent_miss(cache: &Path, id: &str) -> bool {
+    age_under(&cache.join(format!("{id}.miss")), RETRY_MISSES_AFTER)
 }
 
 // ---- mediad -------------------------------------------------------------------------------
@@ -268,17 +308,7 @@ pub fn list_items(addr: &str) -> Result<Vec<Item>, String> {
         .as_array()
         .ok_or("no items")?
         .iter()
-        .map(|i| {
-            let (title, title_year) = split_year(i["title"].as_str().unwrap_or_default());
-            Item {
-            id: i["id"].as_str().unwrap_or_default().to_string(),
-            kind: i["kind"].as_str().unwrap_or_default().to_string(),
-            title,
-            year: title_year.or_else(|| i["date"].as_str().and_then(|d| d.get(..4)).map(str::to_string)),
-            system: i["system"].as_str().map(str::to_string),
-            has_art: !i["art"].is_null(),
-            }
-        })
+        .map(Item::from_json)
         .collect())
 }
 
@@ -293,6 +323,11 @@ pub fn notify_rescan(addr: &str) -> Result<(), String> {
 
 /// GET `url` with curl. `bearer` becomes an Authorization header. Request details go on stdin.
 fn fetch(url: &str, bearer: Option<&str>) -> Result<Vec<u8>, String> {
+    // Picture addresses come out of other sites' answers: one with a quote or a line break in it
+    // could slip curl another option.
+    if !url.starts_with("https://") || url.contains(['"', '\\']) || url.contains(char::is_control) {
+        return Err("not a usable address".into());
+    }
     let mut cfg = format!("url = \"{url}\"\n");
     if let Some(t) = bearer {
         cfg.push_str(&format!("header = \"Authorization: Bearer {t}\"\n"));
@@ -320,7 +355,7 @@ fn min_gap(url: &str) -> Duration {
         Duration::from_millis(3200)
     } else if url.contains("tvmaze.com") {
         Duration::from_millis(600)
-    } else if url.contains("wikipedia.org") || url.contains("wikimedia.org") {
+    } else if ["wikipedia.org", "wikimedia.org", "wikidata.org"].iter().any(|h| url.contains(h)) {
         Duration::from_millis(1000)
     } else {
         Duration::ZERO
@@ -331,7 +366,7 @@ fn min_gap(url: &str) -> Duration {
 fn fetch_polite(url: &str, bearer: Option<&str>) -> Result<Vec<u8>, String> {
     static LAST: std::sync::Mutex<Option<std::collections::HashMap<&'static str, std::time::Instant>>> =
         std::sync::Mutex::new(None);
-    let host: &'static str = ["itunes.apple.com", "tvmaze.com", "wikipedia.org", "wikimedia.org"].into_iter().find(|h| url.contains(h)).unwrap_or("other");
+    let host: &'static str = ["itunes.apple.com", "tvmaze.com", "wikipedia.org", "wikimedia.org", "wikidata.org"].into_iter().find(|h| url.contains(h)).unwrap_or("other");
     let pace = |gap: Duration| {
         let mut g = LAST.lock().unwrap();
         let map = g.get_or_insert_with(Default::default);
@@ -386,10 +421,10 @@ fn lookup_tmdb(key: &str, item: &Item) -> Result<Found, String> {
     if item.kind == "movie"
         && let Some(y) = &item.year
     {
-        poster = tmdb_poster(&tmdb_get(key, &format!("search/{kind}?query={q}&{year_param}={y}"))?);
+        poster = tmdb_poster(&tmdb_get(key, &format!("search/{kind}?query={q}&{year_param}={y}"))?, &item.title);
     }
     if poster.is_none() {
-        poster = tmdb_poster(&tmdb_get(key, &format!("search/{kind}?query={q}"))?);
+        poster = tmdb_poster(&tmdb_get(key, &format!("search/{kind}?query={q}"))?, &item.title);
     }
     match poster {
         Some(p) => Ok(Found::Image("jpg", fetch(&format!("https://image.tmdb.org/t/p/w500{p}"), None)?)),
@@ -401,10 +436,14 @@ fn get_json(url: &str) -> Result<Value, String> {
     serde_json::from_slice(&fetch_polite(url, None)?).map_err(|e| e.to_string())
 }
 
+/// The file extension a picture's bytes call for.
+fn picture_ext(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"\x89PNG") { "png" } else if bytes.starts_with(b"RIFF") { "webp" } else { "jpg" }
+}
+
 fn image(url: &str, _ext: &'static str) -> Result<Found, String> {
     let bytes = fetch_polite(url, None)?;
-    let ext = if bytes.starts_with(b"\x89PNG") { "png" } else if bytes.starts_with(b"RIFF") { "webp" } else { "jpg" };
-    Ok(Found::Image(ext, bytes))
+    Ok(Found::Image(picture_ext(&bytes), bytes))
 }
 
 fn lookup_itunes(item: &Item) -> Result<Found, String> {
@@ -502,12 +541,7 @@ pub fn sync_release_dats(cache: &Path) -> usize {
     for system in ["nes", "snes", "genesis", "sms", "gamegear", "gb", "gbc", "gba", "n64", "32x"] {
         let Some(name) = libretro_dir(system) else { continue };
         let file = dir.join(format!("{name}.dat"));
-        let fresh = std::fs::metadata(&file)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| SystemTime::now().duration_since(t).ok())
-            .is_some_and(|age| age < RELEASE_DB_MAX_AGE);
-        if fresh {
+        if age_under(&file, RELEASE_DB_MAX_AGE) {
             continue;
         }
         let url = format!(
@@ -539,6 +573,10 @@ pub fn run(cfg: &Config, items: &[Item]) -> Summary {
         if item.kind == "channel" || cache_hit(&cfg.cache, &item.id) || recent_miss(&cfg.cache, &item.id) {
             continue;
         }
+        // The viewer said what this is, and that has no poster: one found by title would be wrong again.
+        if details::is_pinned(&cfg.cache, &item.id) {
+            continue;
+        }
         sum.wanted += 1;
         if cfg.max_lookups > 0 && lookups >= cfg.max_lookups {
             break;
@@ -567,6 +605,40 @@ pub fn run(cfg: &Config, items: &[Item]) -> Summary {
         }
     }
     sum
+}
+
+/// Look up what each movie and show is about, where that is not known yet. Returns how many were found.
+pub fn run_details(cfg: &Config, items: &[Item]) -> usize {
+    let net = details::Net { tmdb_key: cfg.tmdb_key.as_deref(), patient: true };
+    let unknown = items.iter().filter(|i| {
+        details::wanted(&i.kind) && details::load(&cfg.cache, &i.id).is_none() && !details::recently_missed(&cfg.cache, &i.id)
+    });
+    let mut found = 0;
+    for (n, item) in unknown.enumerate() {
+        if cfg.max_lookups > 0 && n >= cfg.max_lookups {
+            break;
+        }
+        match details::find(net, &cfg.cache, item) {
+            Ok(Some(d)) => {
+                tracing::info!(id = %item.id, title = %item.title, source = %d.source, matched = %d.title, year = d.year, "details found");
+                found += 1;
+            }
+            Ok(None) => tracing::info!(id = %item.id, title = %item.title, "no details found"),
+            Err(e) => tracing::warn!(id = %item.id, title = %item.title, error = %e, "details lookup failed"),
+        }
+    }
+    found
+}
+
+/// Forget the episode thumbnails that were fetched for a show, so `run_episodes` fetches them again
+/// for its new match. Returns the episodes that lost one.
+pub fn forget_episodes(cache: &Path, show: &str, episodes: &[String]) -> Vec<String> {
+    let _ = std::fs::remove_file(cache.join(format!("{show}.eps-miss")));
+    let lost = episodes.iter().filter(|id| {
+        let gone = ["jpg", "png", "webp"].map(|x| std::fs::remove_file(cache.join(format!("{id}.{x}"))).is_ok());
+        gone.contains(&true)
+    });
+    lost.cloned().collect()
 }
 
 /// `(season, number) -> image URL` from TVmaze's episode list of a show.
@@ -622,18 +694,23 @@ pub fn run_episodes(cfg: &Config, shows: &[Item]) -> usize {
         if missing.is_empty() {
             continue;
         }
-        if std::fs::metadata(cfg.cache.join(&marker)).and_then(|m| m.modified()).ok()
-            .and_then(|t| SystemTime::now().duration_since(t).ok())
-            .is_some_and(|age| age < RETRY_MISSES_AFTER)
-        {
+        if age_under(&cfg.cache.join(&marker), RETRY_MISSES_AFTER) {
             continue;
         }
         let found = (|| -> Result<Option<std::collections::HashMap<(i64, i64), String>>, String> {
-            let hits = get_json(&format!("https://api.tvmaze.com/search/shows?q={}", percent_encode(&show.title)))?;
-            let Some(tv_id) = hits.as_array().into_iter().flatten().find_map(|r| {
-                same_title(r["show"]["name"].as_str()?, &show.title).then(|| r["show"]["id"].as_i64())?
-            }) else {
-                return Ok(None);
+            // The show it was matched to, if that is known; else the first one of the same name.
+            let known = details::load(&cfg.cache, &show.id).filter(|d| d.source == "tvmaze").and_then(|d| d.source_id.parse::<i64>().ok());
+            let tv_id = match known {
+                Some(id) => id,
+                None => {
+                    let hits = get_json(&format!("https://api.tvmaze.com/search/shows?q={}", percent_encode(&show.title)))?;
+                    let Some(id) = hits.as_array().into_iter().flatten().find_map(|r| {
+                        same_title(r["show"]["name"].as_str()?, &show.title).then(|| r["show"]["id"].as_i64())?
+                    }) else {
+                        return Ok(None);
+                    };
+                    id
+                }
             };
             Ok(Some(tvmaze_episode_images(&get_json(&format!("https://api.tvmaze.com/shows/{tv_id}/episodes"))?)))
         })();
@@ -699,10 +776,12 @@ mod tests {
     }
 
     #[test]
-    fn tmdb_takes_the_first_poster() {
+    fn tmdb_takes_the_first_poster_of_the_same_title() {
         let v: Value = serde_json::json!({"results":[{"poster_path":null},{"poster_path":"/a.jpg"},{"poster_path":"/b.jpg"}]});
-        assert_eq!(tmdb_poster(&v).as_deref(), Some("/a.jpg"));
-        assert_eq!(tmdb_poster(&serde_json::json!({"results":[]})), None);
+        assert_eq!(tmdb_poster(&v, "Alien").as_deref(), Some("/a.jpg"));
+        assert_eq!(tmdb_poster(&serde_json::json!({"results":[]}), "Alien"), None);
+        let v = serde_json::json!({"results":[{"title":"Aliens","poster_path":"/2.jpg"},{"title":"Alien","poster_path":"/1.jpg"}]});
+        assert_eq!(tmdb_poster(&v, "Alien").as_deref(), Some("/1.jpg"));
     }
 
     #[test]
@@ -735,6 +814,39 @@ mod tests {
         let item = |id: &str, kind: &str| Item { id: id.into(), kind: kind.into(), title: "T".into(), year: None, system: None, has_art: false };
         let sum = run(&cfg, &[item("a", "game"), item("b", "game"), item("c", "game")]);
         assert_eq!(sum.wanted, 1);
+    }
+
+    #[test]
+    fn a_match_the_viewer_chose_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.info.json"), r#"{"source":"tvmaze","source_id":"1","title":"T","year":null,"summary":"","genres":[],"minutes":null,"rating":null,"cast":[],"poster":null,"pinned":true}"#).unwrap();
+        let cfg = Config { mediad: String::new(), cache: dir.path().into(), tmdb_key: None, max_lookups: 0 };
+        let item = Item { id: "a".into(), kind: "movie".into(), title: "T".into(), year: None, system: None, has_art: false };
+        assert_eq!(run(&cfg, std::slice::from_ref(&item)).wanted, 0);
+        assert_eq!(run_details(&cfg, &[item]), 0);
+    }
+
+    #[test]
+    fn thumbnails_of_an_earlier_match_are_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        for f in ["e-1.jpg", "s-1.eps-miss"] {
+            std::fs::write(dir.path().join(f), b"x").unwrap();
+        }
+        assert_eq!(forget_episodes(dir.path(), "s-1", &["e-1".into(), "e-2".into()]), ["e-1"]);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn addresses_cannot_carry_curl_options() {
+        for url in ["http://x/a.jpg", "https://x/a\"\noutput = \"/etc/x", "https://x/a\nb", "file:///etc/passwd"] {
+            assert_eq!(fetch(url, None), Err("not a usable address".into()), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_shows_year_is_not_its_newest_episodes() {
+        let i = |kind: &str| Item::from_json(&serde_json::json!({"id":"x","kind":kind,"title":"T","date":"2024-03-01","art":null}));
+        assert_eq!((i("movie").year.as_deref(), i("show").year.as_deref()), (Some("2024"), None));
     }
 
     #[test]

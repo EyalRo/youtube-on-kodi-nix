@@ -35,6 +35,7 @@ version = "0.8.2"
 dependencies = [
  "applog",
  "catalog",
+ "serde",
  "serde_json",
  "tempfile",
  "tracing",
@@ -529,6 +530,7 @@ name = "mediad"
 version = "0.8.2"
 dependencies = [
  "applog",
+ "artsync",
  "axum",
  "catalog",
  "scanner",

@@ -10,6 +10,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use scanner::ReleaseDb;
+use artsync::details::{self, Net};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use store::{Store, StoreError};
@@ -23,6 +24,9 @@ pub struct AppState {
     release_db: Arc<ReleaseDb>,
     /// Where artsync stores fetched posters (`<item id>.jpg|png|webp`).
     art_cache: Option<Arc<PathBuf>>,
+    tmdb_key: Option<Arc<String>>,
+    /// Where this server listens, for the episode thumbnail job it starts.
+    bind: Arc<String>,
 }
 
 impl AppState {
@@ -32,7 +36,19 @@ impl AppState {
             media_root: Arc::new(media_root),
             release_db: Arc::new(release_db),
             art_cache: None,
+            tmdb_key: None,
+            bind: Arc::new(String::new()),
         }
+    }
+
+    pub fn with_tmdb_key(mut self, key: Option<String>) -> Self {
+        self.tmdb_key = key.map(Arc::new);
+        self
+    }
+
+    pub fn with_bind(mut self, bind: &str) -> Self {
+        self.bind = Arc::new(bind.to_string());
+        self
     }
 
     pub fn with_art_cache(mut self, dir: PathBuf) -> Self {
@@ -86,8 +102,14 @@ impl AppState {
     }
 }
 
-/// Entries with no artwork next to their media get the cached poster, if artsync fetched one.
+/// Entries with no artwork next to their media get the cached poster, if artsync fetched one. The
+/// poster of a match the viewer chose goes before both.
 fn use_art_cache(scan: &mut scanner::Scan, dir: &std::path::Path) {
+    for e in &mut scan.entries {
+        if let Some(p) = details::match_poster(dir, &e.id) {
+            e.art = Some(p);
+        }
+    }
     for e in scan.entries.iter_mut().filter(|e| e.art.is_none()) {
         e.art = ["jpg", "png", "webp"]
             .iter()
@@ -199,6 +221,9 @@ pub fn router(state: AppState) -> Router {
         .route("/items/{id}/played", post(played))
         .route("/items/{id}/watched", get(watched_status).post(watched))
         .route("/items/{id}/art", get(art))
+        .route("/items/{id}/details", get(item_details).post(find_details))
+        .route("/items/{id}/matches", get(matches))
+        .route("/items/{id}/match", post(choose_match))
         .route("/episodes/{id}/art", get(episode_art))
         .route("/rescan", post(rescan))
         .layer(axum::middleware::from_fn(log_requests))
@@ -353,6 +378,110 @@ async fn watched_status(
         .expect("store lock poisoned")
         .is_watched(&id, p.season)?;
     Ok(Json(json!({ "id": id, "season": p.season, "watched": w })))
+}
+
+/// A movie or show with the folder its details are kept in; other kinds have none.
+fn with_details(s: &AppState, id: &str) -> ApiResult<(catalog::Item, Arc<PathBuf>)> {
+    let item = s.store.lock().expect("store lock poisoned").item(id)?.ok_or_else(|| not_found("item"))?;
+    if !details::wanted(item.kind.as_str()) {
+        return Err(not_found("details for this kind of item"));
+    }
+    Ok((item, s.art_cache.clone().ok_or_else(|| not_found("details: there is no cache folder"))?))
+}
+
+/// Run a job that asks other sites, off the server's threads. Their trouble is a 502.
+async fn ask<T: Send + 'static>(job: impl FnOnce() -> Result<T, String> + Send + 'static) -> ApiResult<T> {
+    match tokio::task::spawn_blocking(job).await {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(e)) => Err(ApiError(StatusCode::BAD_GATEWAY, e)),
+        Err(e) => Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+    }
+}
+
+/// For someone waiting at the TV: one try, no pacing.
+fn at_once(key: &Option<Arc<String>>) -> Net<'_> {
+    Net { tmdb_key: key.as_deref().map(String::as_str), patient: false }
+}
+
+/// What a movie or show is about, as far as it is known here: `details` is null until it was looked
+/// up. Asks nobody, so it answers at once.
+async fn item_details(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    let (item, cache) = with_details(&s, &id)?;
+    Ok(Json(json!({ "details": details::load(&cache, &id), "item": item })))
+}
+
+/// Look the details up now if they are not known yet (artsync does so in the background, some hours
+/// apart). A title that was not found lately is not asked for again.
+async fn find_details(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    let (item, cache) = with_details(&s, &id)?;
+    let mut found = details::load(&cache, &id);
+    if found.is_none() && !details::recently_missed(&cache, &id) {
+        let (wanted, key) = (artsync::Item::from_json(&json!(item)), s.tmdb_key.clone());
+        found = ask(move || details::find(at_once(&key), &cache, &wanted)).await?;
+        tracing::info!(id = %id, found = found.is_some(), "details looked up on request");
+    }
+    Ok(Json(json!({ "details": found, "item": item })))
+}
+
+#[derive(Deserialize)]
+struct MatchQuery {
+    q: Option<String>,
+}
+
+/// Titles an item could be, for "Fix match": by its own title, or by `q`.
+async fn matches(State(s): State<AppState>, Path(id): Path<String>, Query(q): Query<MatchQuery>) -> ApiResult<Json<Value>> {
+    let (item, _) = with_details(&s, &id)?;
+    let known = artsync::Item::from_json(&json!(item));
+    let (title, year) = details::clean_title(&known.title);
+    let typed = q.q.map(|q| q.trim().to_string()).filter(|q| !q.is_empty());
+    // Words the viewer typed stand on their own; the year goes with the title it came with.
+    let year = if typed.is_some() { None } else { known.year.and_then(|y| y.parse().ok()).or(year) };
+    let query = typed.unwrap_or(title);
+    let (key, asked) = (s.tmdb_key.clone(), query.clone());
+    let found = ask(move || details::search(at_once(&key), item.kind.as_str(), &asked, year)).await?;
+    tracing::info!(id = %id, found = found.len(), "matches searched");
+    Ok(Json(json!({ "query": query, "matches": found })))
+}
+
+#[derive(Deserialize)]
+struct Choice {
+    source: String,
+    source_id: String,
+}
+
+/// "Fix match": the item is this entry of this source. Its details and poster replace the ones that
+/// were found by title, and stay.
+async fn choose_match(State(s): State<AppState>, Path(id): Path<String>, Json(c): Json<Choice>) -> ApiResult<Json<Value>> {
+    let (item, cache) = with_details(&s, &id)?;
+    let (key, dir, kind, item_id) = (s.tmdb_key.clone(), cache.clone(), item.kind, id.clone());
+    let d = ask(move || details::pin(at_once(&key), &dir, kind.as_str(), &item_id, &c.source, &c.source_id)).await?;
+    tracing::info!(id = %id, title = %item.title, source = %d.source, source_id = %d.source_id, matched = %d.title, "match chosen");
+    let mut store = s.store.lock().expect("store lock poisoned");
+    // The old cached poster went with the old match; one next to the media stays if there is no other.
+    let own = item.art.as_deref().map(std::path::Path::new).filter(|p| !p.starts_with(cache.as_path()));
+    store.set_art(&id, details::match_poster(&cache, &id).as_deref().or(own))?;
+    if item.kind == catalog::Kind::Show {
+        let episodes: Vec<String> = store.episodes_of(&id)?.into_iter().map(|e| e.id).collect();
+        for lost in artsync::forget_episodes(&cache, &id, &episodes) {
+            store.clear_episode_art(&lost)?;
+        }
+        refetch_thumbnails(&s, artsync::Item::from_json(&json!(item)), &cache);
+    }
+    let item = store.item(&id)?;
+    Ok(Json(json!({ "details": d, "item": item })))
+}
+
+/// Fetch the episode thumbnails of a show again, in the background: they are those of its new match.
+fn refetch_thumbnails(s: &AppState, show: artsync::Item, cache: &std::path::Path) {
+    let cfg = artsync::Config { mediad: s.bind.to_string(), cache: cache.to_path_buf(), tmdb_key: None, max_lookups: 0 };
+    let s = s.clone();
+    std::thread::spawn(move || {
+        if artsync::run_episodes(&cfg, &[show]) > 0
+            && let Err(e) = s.rescan()
+        {
+            tracing::warn!(error = %e, "cannot pick up the new thumbnails; the next scan will");
+        }
+    });
 }
 
 async fn art(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Response> {

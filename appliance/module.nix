@@ -129,7 +129,7 @@ in
         type = types.nullOr types.str;
         default = null;
         example = "/persist/artsync/tmdb.key";
-        description = "File holding a TMDB API key (v3) or read token (v4); a string, not a path, so the secret stays out of the Nix store. Without it only games get artwork.";
+        description = "File holding a TMDB API key (v3) or read token (v4); a string, not a path, so the secret stays out of the Nix store. Without it, sources that need no key are used: iTunes, TVmaze, Wikipedia and Wikidata.";
       };
 
       schedule = mkOption {
@@ -164,6 +164,8 @@ in
       wantedBy = [ "multi-user.target" ];
       after = [ "network.target" ];
       unitConfig.RequiresMountsFor = [ cfg.mediaRoot cfg.stateDir ];
+      # For "Fix match" and details opened before artsync has found them.
+      path = [ pkgs.curl ];
       environment = {
         MEDIAD_MEDIA_ROOT = toString cfg.mediaRoot;
         MEDIAD_DB = "${cfg.stateDir}/mediad.sqlite";
@@ -171,7 +173,11 @@ in
         MEDIAD_RESCAN_SECS = toString cfg.rescanSeconds;
         MEDIAD_LOG = cfg.logLevel;
         MEDIAD_ART_CACHE = "${cfg.stateDir}/art";
+        SSL_CERT_FILE = "/etc/ssl/certs/ca-bundle.crt";
       } // vlogsEnv
+      // lib.optionalAttrs (cfg.artsync.tmdbKeyFile != null) {
+        MEDIAD_TMDB_KEY_FILE = cfg.artsync.tmdbKeyFile;
+      }
       // lib.optionalAttrs (cfg.releaseDbDir != null) {
         MEDIAD_RELEASE_DB = toString cfg.releaseDbDir;
       };

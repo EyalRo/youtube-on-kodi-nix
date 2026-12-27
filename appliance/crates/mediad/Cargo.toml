@@ -7,6 +7,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+artsync = { path = "../artsync" }
 catalog = { path = "../catalog" }
 scanner = { path = "../scanner" }
 store = { path = "../store" }
