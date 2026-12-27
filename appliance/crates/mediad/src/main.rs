@@ -52,7 +52,9 @@ async fn main() {
     };
     tracing::info!(media_root = %media_root.display(), db = %db_path.display(), %bind, rescan_secs, debug_build = applog::DEBUG_BUILD, "mediad starting");
 
-    let mut state = AppState::new(store, media_root, release_db);
+    let mut state = AppState::new(store, media_root, release_db)
+        .with_tmdb_key(artsync::tmdb_key("MEDIAD_TMDB_KEY_FILE"))
+        .with_bind(&bind);
     if let Ok(dir) = std::env::var("MEDIAD_ART_CACHE")
         && !dir.is_empty()
     {

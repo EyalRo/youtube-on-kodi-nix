@@ -9,16 +9,7 @@ fn env_or(name: &str, default: &str) -> String {
 
 fn main() -> ExitCode {
     applog::init("artsync", "ARTSYNC_LOG");
-    let tmdb_key = std::env::var("ARTSYNC_TMDB_KEY_FILE")
-        .ok()
-        .filter(|p| !p.is_empty())
-        .and_then(|p| match std::fs::read_to_string(&p) {
-            Ok(k) => Some(k.trim().to_string()).filter(|k| !k.is_empty()),
-            Err(e) => {
-                tracing::warn!(file = %p, error = %e, "cannot read the TMDB key; movies and shows will be skipped");
-                None
-            }
-        });
+    let tmdb_key = artsync::tmdb_key("ARTSYNC_TMDB_KEY_FILE");
     let max_lookups = match env_or("ARTSYNC_MAX_LOOKUPS", "0").parse() {
         Ok(n) => n,
         Err(_) => {
@@ -49,10 +40,12 @@ fn main() -> ExitCode {
     };
     tracing::info!(without_art = items.len(), tmdb = cfg.tmdb_key.is_some(), "artsync starting");
     let s = run(&cfg, &items);
+    let details = artsync::run_details(&cfg, &items);
     let episodes = artsync::run_episodes(&cfg, &items);
     tracing::info!(
         wanted = s.wanted, fetched = s.fetched, no_artwork_found = s.missed,
         failed = s.failed,
+        details,
         episode_thumbnails = episodes,
         "artsync finished"
     );

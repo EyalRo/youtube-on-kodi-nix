@@ -438,6 +438,21 @@ impl Store {
             .flatten())
     }
 
+    /// Point an entry at another poster (or none), as the next scan will find it.
+    pub fn set_art(&mut self, id: &str, art: Option<&Path>) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE entries SET art = ?2 WHERE id = ?1",
+            params![id, art.map(|a| a.to_string_lossy().into_owned())],
+        )?;
+        Ok(())
+    }
+
+    /// The thumbnail of an episode is gone.
+    pub fn clear_episode_art(&mut self, id: &str) -> Result<(), StoreError> {
+        self.conn.execute("UPDATE episodes SET art = NULL WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
     /// Episodes of a show (season, episode order) or channel (newest first), with watch state.
     pub fn episodes_of(&self, item_id: &str) -> Result<Vec<EpisodeView>, StoreError> {
         let channel = self
