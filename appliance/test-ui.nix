@@ -149,6 +149,18 @@ pkgs.testers.runNixOSTest {
         machine.wait_until_succeeds("journalctl -u ui.service --no-pager -o cat | grep -q 'watched toggle applied'", timeout=30)
         after = int(machine.succeed("sqlite3 /persist/mediad/mediad.sqlite 'select count(*) from play_state where watched=1'").strip())
         assert after != before, (before, after, ui_log())
+        # Its second entry opens the details. The VM has no internet: it says so and stays usable.
+        machine.send_key("menu")
+        machine.wait_until_succeeds("journalctl -u ui.service --no-pager -o cat | grep -c 'menu opened' | grep -q 2", timeout=30)
+        machine.send_key("down")
+        machine.sleep(1)
+        machine.send_key("ret")
+        machine.wait_until_succeeds("journalctl -u ui.service --no-pager -o cat | grep -q 'details opened'", timeout=30)
+        machine.wait_until_succeeds("journalctl -u ui.service --no-pager -o cat | grep -q 'cannot look the details up'", timeout=60)
+        machine.sleep(1)
+        machine.screenshot("ui-7b-details")
+        machine.send_key("esc")
+        machine.sleep(1)
         machine.send_key("up")      # onto the top bar
         machine.sleep(1)
         machine.send_key("ret")     # settings

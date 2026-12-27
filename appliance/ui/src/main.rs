@@ -20,6 +20,8 @@ mod bluez;
 mod gamepad;
 // Generated posters for the game group tiles.
 mod groups;
+// The words of the details view.
+mod info;
 // Whether the library (mediad, and so the NAS) can be used yet.
 mod library;
 // Posters decoded off the UI thread.
@@ -83,11 +85,14 @@ fn install_state(status: &str, available: &str) -> &'static str {
     }
 }
 
-/// A bare HTTP/1.0 GET: mediad is on localhost and replies with a Content-Length.
-fn get(addr: &str, path: &str) -> Result<(u16, String, Vec<u8>), String> {
+/// A bare HTTP/1.0 request (mediad is on localhost and closes the connection after its reply), with a
+/// JSON body unless `body` is null. Returns the status, content type and body.
+fn request(addr: &str, method: &str, path: &str, body: &Value, wait: Duration) -> Result<(u16, String, Vec<u8>), String> {
     let mut s = TcpStream::connect(addr).map_err(|e| format!("cannot reach mediad at {addr}: {e}"))?;
-    s.set_read_timeout(Some(Duration::from_secs(10))).ok();
-    write!(s, "GET {path} HTTP/1.0\r\nHost: {addr}\r\n\r\n").map_err(|e| e.to_string())?;
+    s.set_read_timeout(Some(wait)).ok();
+    let payload = if body.is_null() { String::new() } else { body.to_string() };
+    let about = if method == "GET" { String::new() } else { format!("Content-Type: application/json\r\nContent-Length: {}\r\n", payload.len()) };
+    write!(s, "{method} {path} HTTP/1.0\r\nHost: {addr}\r\n{about}\r\n{payload}").map_err(|e| e.to_string())?;
     let mut raw = Vec::new();
     s.read_to_end(&mut raw).map_err(|e| e.to_string())?;
     let split = raw
@@ -105,6 +110,24 @@ fn get(addr: &str, path: &str) -> Result<(u16, String, Vec<u8>), String> {
         .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-type:").map(|v| v.trim().to_string()))
         .unwrap_or_default();
     Ok((status, ctype, raw[split + 4..].to_vec()))
+}
+
+/// What mediad has at hand: it answers at once.
+const AT_HAND: Duration = Duration::from_secs(10);
+/// What mediad has to ask other sites for: a few requests, each of which may take a while.
+const ASKS_OUT: Duration = Duration::from_secs(100);
+
+fn get(addr: &str, path: &str) -> Result<(u16, String, Vec<u8>), String> {
+    request(addr, "GET", path, &Value::Null, AT_HAND)
+}
+
+/// A request that mediad passes on to other sites; not for the UI thread.
+fn ask_out(addr: &str, method: &str, path: &str, body: &Value) -> Result<Value, String> {
+    let (status, _, body) = request(addr, method, path, body, ASKS_OUT)?;
+    if status != 200 {
+        return Err(format!("{path}: HTTP {status}"));
+    }
+    serde_json::from_slice(&body).map_err(|e| format!("{path}: {e}"))
 }
 
 fn get_json(addr: &str, path: &str) -> Result<Value, String> {
@@ -157,6 +180,8 @@ struct Season {
 /// A show or channel page's data.
 struct Detail {
     id: String,
+    /// A TV show, not a channel.
+    show: bool,
     title: String,
     seasons: Vec<Season>,
 }
@@ -179,6 +204,7 @@ fn load_detail(addr: &str, id: &str) -> Result<Detail, String> {
     }
     Ok(Detail {
         id: id.to_string(),
+        show: v["item"]["kind"].as_str() == Some("show"),
         title: v["item"]["title"].as_str().unwrap_or_default().to_string(),
         seasons: seasons
             .into_iter()
@@ -342,6 +368,13 @@ fn launch(ui: &App, id: &str, inproc: bool, play: &str) {
         if let Some((mediad, cache)) = RELOAD.get() {
             refresh_page_marks(ui, mediad);
             reload_home(ui, mediad, cache, "playback");
+            // The details view it was started from says how far that got.
+            if ui.get_info_open() {
+                match get_json(mediad, &format!("/items/{}/details", ui.get_info_id())) {
+                    Ok(v) => show_info(ui, &v, false),
+                    Err(e) => tracing::warn!(error = %e, "cannot refresh the details"),
+                }
+            }
         }
     } else {
         // Without this file the supervisor will not run `play`, so the press would do nothing.
@@ -633,11 +666,32 @@ fn state_dir() -> PathBuf {
     PathBuf::from(env_or("UI_STATE", "/tmp/appliance-ui"))
 }
 
+/// The tile the focus is on: on the home screen or in a full list.
+fn focused_tile(ui: &App) -> Option<TileData> {
+    if ui.get_all_open() {
+        return ui.get_all_items().row_data(ui.get_sel_all() as usize);
+    }
+    ui.get_rows().row_data(usize::try_from(ui.get_sel_row()).ok()?)?.tiles.row_data(ui.get_sel_col() as usize)
+}
+
+/// The movie or show whose details the menu can open here: the focused tile, or the open show page.
+fn info_target(ui: &App) -> Option<String> {
+    if ui.get_detail() && !ui.get_all_open() {
+        let page = PAGE.with(std::rc::Rc::clone);
+        let show = page.borrow().as_ref().filter(|d| d.show).map(|d| d.id.clone());
+        return show;
+    }
+    focused_tile(ui).filter(|t| matches!(t.kind.as_str(), "movie" | "show")).map(|t| t.id.to_string())
+}
+
 /// What the menu button should act on, given the current focus. Returns
 /// `(id, season, label)` where `season = Some(n)` means the whole season `n` of
 /// a show/channel, and `None` means the single movie/game/episode, or the whole
 /// show/channel. `None` overall means nothing is menuable here.
 fn menu_target(ui: &App) -> Option<(String, Option<i32>, String)> {
+    if ui.get_settings_open() || ui.get_info_open() || ui.get_loading() {
+        return None;
+    }
     // A show or channel page: an episode (detail-focus 1), a season tab (0), or
     // the top bar (-1). The bar has nothing to mark.
     if ui.get_detail() {
@@ -663,12 +717,8 @@ fn menu_target(ui: &App) -> Option<(String, Option<i32>, String)> {
     } else {
         // Home screen: the focused tile. Shows/channels are the whole show;
         // movies/games are themselves.
-        let rows = ui.get_rows();
-        let tile = rows
-            .row_data(ui.get_sel_row() as usize)?
-            .tiles
-            .row_data(ui.get_sel_col() as usize)?;
-        if ui.get_all_open() || matches!(tile.kind.as_str(), "all" | "group") {
+        let tile = focused_tile(ui)?;
+        if matches!(tile.kind.as_str(), "all" | "group") {
             return None;
         }
         // On Continue Watching a mark is for what plays next, not for the whole show.
@@ -679,34 +729,203 @@ fn menu_target(ui: &App) -> Option<(String, Option<i32>, String)> {
     }
 }
 
-/// A bare HTTP/1.0 POST with a JSON body; returns Ok on 2xx.
+/// A POST with a JSON body; returns Ok on 2xx.
 fn post_json(addr: &str, path: &str, body: &serde_json::Value) -> Result<(), String> {
-    let mut s = TcpStream::connect(addr).map_err(|e| format!("cannot reach mediad at {addr}: {e}"))?;
-    s.set_read_timeout(Some(Duration::from_secs(10))).ok();
-    let payload = body.to_string();
-    write!(
-        s,
-        "POST {path} HTTP/1.0\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
-        payload.len()
-    )
-    .map_err(|e| e.to_string())?;
-    let mut raw = Vec::new();
-    s.read_to_end(&mut raw).map_err(|e| e.to_string())?;
-    let head = String::from_utf8_lossy(&raw)
-        .split("\r\n\r\n")
-        .next()
-        .unwrap_or_default()
-        .to_string();
-    let status: u16 = head
-        .split_whitespace()
-        .nth(1)
-        .and_then(|c| c.parse().ok())
-        .ok_or("malformed status line")?;
-    if status >= 200 && status < 300 {
-        Ok(())
-    } else {
-        Err(format!("{path}: HTTP {status}"))
+    match request(addr, "POST", path, body, AT_HAND)? {
+        (200..300, ..) => Ok(()),
+        (status, ..) => Err(format!("{path}: HTTP {status}")),
     }
+}
+
+/// Fill the details view from mediad's reply (`item` and `details`). `looking` while more may come.
+fn show_info(ui: &App, reply: &Value, looking: bool) {
+    let (item, details) = (&reply["item"], &reply["details"]);
+    let i = info::info(details);
+    let known = !details.is_null();
+    ui.set_info_title(item["title"].as_str().unwrap_or_default().into());
+    ui.set_info_note(
+        if known && i.summary.is_empty() {
+            "There is no summary of this title."
+        } else if known {
+            ""
+        } else if looking {
+            "Looking for details…"
+        } else {
+            "No details found. Fix match lets you search for this title yourself."
+        }
+        .into(),
+    );
+    ui.set_info_meta(i.meta.into());
+    ui.set_info_rating(i.rating.into());
+    ui.set_info_summary(i.summary.into());
+    ui.set_info_cast(i.cast.into());
+    ui.set_info_credit(i.credit.into());
+    let mut actions = vec![SharedString::from(info::play_label(item))];
+    if item["kind"] == "show" {
+        actions.push(EPISODES.into());
+    }
+    actions.push(FIX_MATCH.into());
+    ui.set_info_actions(ModelRc::new(VecModel::from(actions)));
+}
+
+const EPISODES: &str = "Episodes";
+const FIX_MATCH: &str = "Fix match";
+
+/// Put the poster of the title on its details view, from memory, the disk or mediad.
+fn show_info_art(ui: &App, mediad: &str, cache: &Path, id: &str) {
+    if let Some(art) = pictures::decoded(id) {
+        ui.set_info_art(art);
+        ui.set_info_has_art(true);
+        return;
+    }
+    ui.set_info_has_art(false);
+    let (weak, addr, cache, id) = (ui.as_weak(), mediad.to_string(), cache.to_path_buf(), id.to_string());
+    std::thread::spawn(move || {
+        let file = pictures::on_disk(&cache, &id).or_else(|| fetch_image(&addr, &format!("/items/{id}/art"), &id, &cache));
+        let Some(pixels) = file.and_then(|f| pictures::decode(&f).ok()) else { return };
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            show_picture(&ui, &id, pixels);
+            if ui.get_info_id() == id && let Some(art) = pictures::decoded(&id) {
+                ui.set_info_art(art);
+                ui.set_info_has_art(true);
+            }
+        });
+    });
+}
+
+/// Open the details view of a movie or show. What mediad does not know yet it looks up meanwhile.
+fn open_info(ui: &App, mediad: &str, cache: &Path, id: &str) {
+    let path = format!("/items/{id}/details");
+    let reply = match get_json(mediad, &path) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::error!(%id, error = %e, "cannot open the details");
+            ui.invoke_say("The details could not be opened".into());
+            return;
+        }
+    };
+    let known = !reply["details"].is_null();
+    ui.set_info_id(id.into());
+    show_info(ui, &reply, !known);
+    show_info_art(ui, mediad, cache, id);
+    ui.set_info_sel(0);
+    ui.set_match_open(false);
+    ui.set_kb_open(false);
+    ui.set_info_open(true);
+    tracing::info!(%id, known, "details opened");
+    if known {
+        return;
+    }
+    let (weak, addr, id) = (ui.as_weak(), mediad.to_string(), id.to_string());
+    std::thread::spawn(move || {
+        let found = ask_out(&addr, "POST", &path, &serde_json::json!({}));
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            // Another title may be open by now, or a match chosen.
+            if ui.get_info_id() != id || ui.get_info_note().is_empty() {
+                return;
+            }
+            match found {
+                Ok(v) => {
+                    tracing::info!(%id, found = !v["details"].is_null(), "details looked up");
+                    show_info(&ui, &v, false);
+                }
+                Err(e) => {
+                    tracing::warn!(%id, error = %e, "cannot look the details up");
+                    ui.set_info_note("The details could not be looked up. Is the internet connection working?".into());
+                }
+            }
+        });
+    });
+}
+
+/// Counts searches of "Fix match", so that only the newest one's result is shown.
+static SEARCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Search for titles the open item could be: by its own title, or by the words the viewer typed.
+fn search_matches(ui: &App, mediad: &str, found: &std::sync::Arc<std::sync::Mutex<Vec<Value>>>, words: Option<&str>) {
+    use std::sync::atomic::Ordering;
+    let run = SEARCH.fetch_add(1, Ordering::SeqCst) + 1;
+    let id = ui.get_info_id().to_string();
+    let query = words.map(|w| format!("?q={}", info::percent_encode(w))).unwrap_or_default();
+    ui.set_match_query(words.unwrap_or_default().into());
+    ui.set_match_items(Default::default());
+    ui.set_match_note("Searching…".into());
+    ui.set_match_busy(true);
+    ui.set_match_sel(0);
+    let (weak, addr, found) = (ui.as_weak(), mediad.to_string(), found.clone());
+    std::thread::spawn(move || {
+        let reply = ask_out(&addr, "GET", &format!("/items/{id}/matches{query}"), &Value::Null);
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            if SEARCH.load(Ordering::SeqCst) != run {
+                return;
+            }
+            ui.set_match_busy(false);
+            let v = match reply {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!(%id, error = %e, "cannot search for matches");
+                    ui.set_match_note("The search did not work. Is the internet connection working?".into());
+                    return;
+                }
+            };
+            let matches = v["matches"].as_array().cloned().unwrap_or_default();
+            tracing::info!(%id, found = matches.len(), "matches found");
+            ui.set_match_query(v["query"].as_str().unwrap_or_default().into());
+            ui.set_match_note(if matches.is_empty() { "Nothing found. Try other words." } else { "" }.into());
+            let rows: Vec<MatchData> = matches
+                .iter()
+                .map(info::result)
+                .map(|(title, about)| MatchData { title: title.into(), about: about.into() })
+                .collect();
+            ui.set_match_sel(if rows.is_empty() { 0 } else { 1 });
+            ui.set_match_items(ModelRc::new(VecModel::from(rows)));
+            *found.lock().unwrap() = matches;
+        });
+    });
+}
+
+/// Tell mediad which title the open item is, then show its new details and pictures everywhere.
+fn choose_match(ui: &App, mediad: &str, cache: &Path, choice: &Value) {
+    let id = ui.get_info_id().to_string();
+    let body = serde_json::json!({ "source": choice["source"], "source_id": choice["source_id"] });
+    tracing::info!(%id, source = %choice["source"], source_id = %choice["source_id"], "match chosen");
+    ui.set_match_note("Fetching the details…".into());
+    ui.set_match_busy(true);
+    let (weak, addr, cache) = (ui.as_weak(), mediad.to_string(), cache.to_path_buf());
+    std::thread::spawn(move || {
+        let reply = ask_out(&addr, "POST", &format!("/items/{id}/match"), &body);
+        // The episode thumbnails are those of the new match too, so the cached ones go.
+        let episodes: Vec<String> = match &reply {
+            Ok(_) => get_json(&addr, &format!("/items/{id}"))
+                .ok()
+                .and_then(|v| Some(v["episodes"].as_array()?.iter().filter_map(|e| Some(e["id"].as_str()?.to_string())).collect()))
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            ui.set_match_busy(false);
+            let v = match reply {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!(%id, error = %e, "cannot change the match");
+                    ui.set_match_note("The match could not be changed. Select Search again to try once more.".into());
+                    ui.set_match_sel(0);
+                    return;
+                }
+            };
+            pictures::forget(&cache, &id);
+            for e in &episodes {
+                pictures::forget(&cache.join("episodes"), e);
+            }
+            tracing::info!(%id, "match changed");
+            reload_home(&ui, &addr, &cache, "match changed");
+            if ui.get_info_id() == id {
+                ui.set_match_open(false);
+                show_info(&ui, &v, false);
+                show_info_art(&ui, &addr, &cache, &id);
+            }
+        });
+    });
 }
 
 thread_local! {
@@ -764,6 +983,14 @@ fn refresh_after_toggle(ui: &App, mediad: &str, cache: &Path) {
         HOME_STALE.set(true);
     } else {
         reload_home(ui, mediad, cache, "watched mark");
+    }
+    // A full list keeps its order and its titles; only the mark of the focused one changed.
+    if ui.get_all_open()
+        && let Some(mut tile) = focused_tile(ui)
+        && let Ok(v) = get_json(mediad, &format!("/items/{}/watched", tile.id))
+    {
+        tile.viewed = v["watched"].as_bool().unwrap_or(false);
+        ui.get_all_items().set_row_data(ui.get_sel_all() as usize, tile);
     }
 }
 
@@ -1412,6 +1639,8 @@ fn main() -> Result<(), slint::PlatformError> {
         let _ = slint::quit_event_loop();
     });
     let page = PAGE.with(std::rc::Rc::clone);
+    // What the last search of "Fix match" found, in the order on the screen.
+    let found: std::sync::Arc<std::sync::Mutex<Vec<Value>>> = Default::default();
     let remember_page = |id: &str, season: i32, ep: i32| {
         let _ = std::fs::write(state_dir().join("detail"), format!("{id} {season} {ep}"));
     };
@@ -1459,6 +1688,36 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     {
         let (page, mediad_c, cache_dir, play, cache_c) = (page.clone(), mediad.clone(), cache.join("episodes"), play.clone(), cache.clone());
+        // The buttons of the details view.
+        {
+            let (weak, page, mediad, cache_dir, play, found) =
+                (ui.as_weak(), page.clone(), mediad.clone(), cache_dir.clone(), play.clone(), found.clone());
+            ui.on_info_activate(move |i| {
+                let Some(ui) = weak.upgrade() else { return };
+                let id = ui.get_info_id();
+                match ui.get_info_actions().row_data(i as usize).as_deref() {
+                    None => {}
+                    Some(FIX_MATCH) => {
+                        tracing::info!(%id, "fix match opened");
+                        ui.set_match_open(true);
+                        search_matches(&ui, &mediad, &found, None);
+                    }
+                    Some(EPISODES) => {
+                        let open = page.borrow().as_ref().is_some_and(|d| d.id == id.as_str()) && ui.get_detail();
+                        if !open {
+                            let opened = open_detail(&ui, &mediad, id.as_str(), 0, 0, &cache_dir);
+                            if opened.is_some() {
+                                let _ = std::fs::write(state_dir().join("detail"), format!("{id} 0 0"));
+                            }
+                            *page.borrow_mut() = opened;
+                        }
+                        ui.set_info_open(false);
+                        ui.set_all_open(false);
+                    }
+                    Some(_) => begin_launch(&ui, id.as_str(), inproc, &play),
+                }
+            });
+        }
         // Open a show/channel page, or start the movie/game/video.
         let choose = std::rc::Rc::new(move |ui: &App, tile: &TileData| {
             if !tile.play_id.is_empty() {
@@ -1526,10 +1785,37 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
-    // The watched-toggle menu. Pressing menu on a highlighted tile or an episode
-    // (or a season tab) opens a one-entry menu: "Mark watched"/"Mark unwatched",
-    // decided by the target's current watched state. Shows and seasons are
-    // groupings: a show is watched when all its episodes are.
+    // "Fix match".
+    ui.on_without_last(|s| {
+        let mut s = s.to_string();
+        s.pop();
+        s.into()
+    });
+    {
+        let (weak, mediad, found) = (ui.as_weak(), mediad.clone(), found.clone());
+        ui.on_match_search(move |words| {
+            if let Some(ui) = weak.upgrade() {
+                search_matches(&ui, &mediad, &found, Some(words.trim()));
+            }
+        });
+    }
+    {
+        let (weak, mediad, cache, found) = (ui.as_weak(), mediad.clone(), cache.clone(), found.clone());
+        ui.on_match_choose(move |i| {
+            let Some(ui) = weak.upgrade() else { return };
+            let choice = found.lock().unwrap().get(i as usize).cloned();
+            if let Some(choice) = choice {
+                choose_match(&ui, &mediad, &cache, &choice);
+            }
+        });
+    }
+
+    // The menu. Pressing menu on a highlighted tile or an episode (or a season tab) offers "Mark
+    // watched"/"Mark unwatched", decided by the target's current watched state, and the details of
+    // the movie or show. Shows and seasons are groupings: a show is watched when all its episodes are.
+    const MARK_WATCHED: &str = "Mark watched";
+    const MARK_UNWATCHED: &str = "Mark unwatched";
+    const DETAILS: &str = "Details";
     {
         let (weak, mediad, cache) = (ui.as_weak(), mediad.clone(), cache.clone());
         ui.on_menu({
@@ -1554,7 +1840,12 @@ fn main() -> Result<(), slint::PlatformError> {
                         false
                     });
                 ui.set_menu_title(format!("{label}").into());
-                ui.set_menu_action(if watched { "Mark unwatched".into() } else { "Mark watched".into() });
+                let mut actions = vec![SharedString::from(if watched { MARK_UNWATCHED } else { MARK_WATCHED })];
+                if info_target(&ui).is_some() {
+                    actions.push(DETAILS.into());
+                }
+                ui.set_menu_actions(ModelRc::new(VecModel::from(actions)));
+                ui.set_menu_sel(0);
                 ui.set_menu_open(true);
                 tracing::info!(id, season, watched, "menu opened");
             }
@@ -1569,10 +1860,18 @@ fn main() -> Result<(), slint::PlatformError> {
         });
         ui.on_menu_activate({
             let (weak, mediad) = (weak.clone(), mediad.clone());
-            move || {
+            move |i| {
                 let Some(ui) = weak.upgrade() else { return };
+                let Some(action) = ui.get_menu_actions().row_data(i as usize) else { return };
+                if action == DETAILS {
+                    ui.set_menu_open(false);
+                    if let Some(id) = info_target(&ui) {
+                        open_info(&ui, &mediad, &cache, &id);
+                    }
+                    return;
+                }
                 let Some((id, season, _)) = menu_target(&ui) else { return };
-                let watching = ui.get_menu_action().as_str().starts_with("Mark watched");
+                let watching = action == MARK_WATCHED;
                 let base = format!("/items/{id}/watched");
                 let uri = match (season, watching) {
                     (Some(s), true) => format!("{base}?season={s}"),

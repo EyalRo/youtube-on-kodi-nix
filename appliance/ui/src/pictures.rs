@@ -77,6 +77,17 @@ pub fn keep(id: &str, pixels: Pixels) -> Image {
     image
 }
 
+/// Drop a picture from memory and disk: the title has another one now.
+pub fn forget(cache: &Path, id: &str) {
+    DECODED.with_borrow_mut(|d| d.remove(id));
+    while let Some(file) = on_disk(cache, id) {
+        if let Err(e) = std::fs::remove_file(&file) {
+            tracing::warn!(file = %file.display(), error = %e, "cannot remove an old picture");
+            return;
+        }
+    }
+}
+
 /// Run `job` for every item on a few threads and wait for them all.
 fn in_parallel<T: Sync>(items: &[T], job: impl Fn(&T) + Sync) {
     let next = AtomicUsize::new(0);
@@ -252,6 +263,9 @@ mod tests {
         decode_later(For::Page, dir.clone(), Vec::new(), |_| None, |_, _| {}, |_| {});
         go_tx.send(()).unwrap();
         assert_eq!(end_rx.recv_timeout(Duration::from_secs(10)).unwrap().missing, 1);
+        // A title that got another picture forgets the old one, in memory and on disk.
+        forget(&dir, "a");
+        assert!(decoded("a").is_none() && on_disk(&dir, "a").is_none());
         std::fs::remove_dir_all(&dir).ok();
     }
 
