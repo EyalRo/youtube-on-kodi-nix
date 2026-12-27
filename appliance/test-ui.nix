@@ -54,6 +54,9 @@ pkgs.testers.runNixOSTest {
 
     machine.wait_for_unit("mediad.service")
     machine.wait_for_file("/dev/dri/card0")
+    # Keys pressed before udev has set up the keyboard are lost (seen on a host without KVM).
+    machine.wait_for_unit("multi-user.target")
+    machine.succeed("udevadm settle --timeout=120")
     movie("Alpha", 4, "0x3a6ea5")
     movie("Bravo", 4, "0xa53a6e")
     movie("סרט בדיקה", 4, "0x6ea53a")
