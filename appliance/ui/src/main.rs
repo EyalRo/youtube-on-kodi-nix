@@ -337,12 +337,11 @@ fn launch(ui: &App, id: &str, inproc: bool, play: &str) {
             let _ = ui.show();
         }
         ui.set_loading(false);
-        // What was just watched leaves the Everything and Movies rows.
+        // What was just watched leaves the Everything and Movies rows, and Continue Watching moves on.
+        // The player may have gone through several episodes, so the page's marks change too.
         if let Some((mediad, cache)) = RELOAD.get() {
-            match load_rows(mediad, cache, true, "playback") {
-                Ok(rows) => set_rows_keep_cols(ui, rows),
-                Err(e) => tracing::warn!(error = %e, "cannot reload rows after playback"),
-            }
+            refresh_page_marks(ui, mediad);
+            reload_home(ui, mediad, cache, "playback");
         }
     } else {
         // Without this file the supervisor will not run `play`, so the press would do nothing.
@@ -461,7 +460,7 @@ fn load_rows(addr: &str, cache: &Path, live: bool, why: &str) -> Result<Rows, St
                 } else {
                     None
                 };
-                tile_data(it, art)
+                tile_data(it, id, art)
             })
             .collect();
         // A row shows at most MAX_TILES; its last tile opens the whole row as a list.
@@ -473,7 +472,7 @@ fn load_rows(addr: &str, cache: &Path, live: bool, why: &str) -> Result<Rows, St
                 subtitle: format!("{} items", items.len()).into(),
                 has_art: false,
                 art: Default::default(),
-                viewed: false,
+                ..Default::default()
             });
         }
         load.cards += tiles.len();
@@ -509,7 +508,11 @@ fn group_art(id: &str) -> Image {
     Image::from_rgba8(buf)
 }
 
-fn tile_data(it: &Value, art: Option<Image>) -> TileData {
+/// The home row of titles under way: choosing one plays on instead of opening its page.
+const CONTINUE_ROW: &str = "continue";
+
+fn tile_data(it: &Value, row_id: &str, art: Option<Image>) -> TileData {
+    let up_next = if row_id == CONTINUE_ROW { &it["up_next"] } else { &Value::Null };
     TileData {
         id: it["id"].as_str().unwrap_or_default().into(),
         kind: it["kind"].as_str().unwrap_or_default().into(),
@@ -518,10 +521,30 @@ fn tile_data(it: &Value, art: Option<Image>) -> TileData {
         has_art: art.is_some(),
         art: art.unwrap_or_default(),
         viewed: it["viewed"].as_bool().unwrap_or(false),
+        play_id: up_next["id"].as_str().unwrap_or_default().into(),
+        progress: up_next["progress"].as_f64().unwrap_or(0.0) as f32,
     }
 }
 
-/// Swap in freshly loaded rows, keeping each row's remembered column (matched by row id).
+/// Where the focus goes when the rows change under it: the same row, wherever it is now (Continue
+/// Watching comes and goes above the others), and the same title in it, or else the same place.
+/// `old` and `new` are the rows as (id, title ids).
+fn follow_focus(old: &[(String, Vec<String>)], new: &[(String, Vec<String>)], row: i32, col: i32) -> (i32, i32) {
+    let Some((id, titles)) = usize::try_from(row).ok().and_then(|r| old.get(r)) else { return (row, col) };
+    let Some(to) = new.iter().position(|(n, _)| n == id) else {
+        return ((row).min(new.len() as i32 - 1).max(0), 0);
+    };
+    let title = titles.get(col as usize);
+    let same = new[to].1.iter().position(|t| Some(t) == title);
+    (to as i32, same.map_or(col.min(new[to].1.len() as i32 - 1).max(0), |c| c as i32))
+}
+
+fn row_ids<'a>(rows: impl Iterator<Item = &'a RowData>) -> Vec<(String, Vec<String>)> {
+    rows.map(|r| (r.id.to_string(), r.tiles.iter().map(|t| t.id.to_string()).collect())).collect()
+}
+
+/// Swap in freshly loaded rows, keeping each row's remembered column (matched by row id) and the
+/// focus on the title it is on.
 fn set_rows_keep_cols(ui: &App, mut loaded: Rows) {
     let old = ui.get_rows();
     for r in loaded.rows.iter_mut() {
@@ -530,7 +553,11 @@ fn set_rows_keep_cols(ui: &App, mut loaded: Rows) {
             r.col = o.col.min(r.tiles.row_count() as i32 - 1).max(0);
         }
     }
+    let shown: Vec<RowData> = old.iter().collect();
+    let (row, col) = follow_focus(&row_ids(shown.iter()), &row_ids(loaded.rows.iter()), ui.get_sel_row(), ui.get_sel_col());
     set_rows(ui, loaded);
+    ui.set_sel_row(row);
+    ui.set_sel_col(col);
 }
 
 /// Put loaded rows on the home screen, time them, and start on the posters they still miss.
@@ -644,6 +671,10 @@ fn menu_target(ui: &App) -> Option<(String, Option<i32>, String)> {
         if ui.get_all_open() || matches!(tile.kind.as_str(), "all" | "group") {
             return None;
         }
+        // On Continue Watching a mark is for what plays next, not for the whole show.
+        if !tile.play_id.is_empty() && tile.play_id != tile.id {
+            return Some((tile.play_id.to_string(), None, format!("{} · {}", tile.title, tile.subtitle)));
+        }
         Some((tile.id.to_string(), None, tile.title.to_string()))
     }
 }
@@ -678,48 +709,61 @@ fn post_json(addr: &str, path: &str, body: &serde_json::Value) -> Result<(), Str
     }
 }
 
-/// After a watched toggle, reload the rows (home) or reopen the page (detail) so
-/// the ✓/progress marks reflect the change.
-fn refresh_after_toggle(
-    ui: &App,
-    mediad: &str,
-    page: &std::cell::RefCell<Option<Detail>>,
-    cache_dir: &Path,
-    cache: &Path,
-    inproc: &bool,
-    play: &str,
-) {
-    let _ = (inproc, play, cache_dir);
-    let id = page.borrow().as_ref().map(|d| d.id.clone());
-    if let Some(id) = id {
-        // Only the watched/progress marks changed: swap in fresh data and patch the visible
-        // tiles in place, keeping their already-decoded artwork (no image fetches or decodes).
-        match load_detail(mediad, &id) {
-            Ok(fresh) => {
-                let model = ui.get_episodes();
-                let by_id: std::collections::HashMap<&str, &Value> = fresh
-                    .seasons
-                    .iter()
-                    .flat_map(|s| s.episodes.iter())
-                    .filter_map(|e| Some((e["id"].as_str()?, e)))
-                    .collect();
-                for i in 0..model.row_count() {
-                    let Some(mut row) = model.row_data(i) else { continue };
-                    let Some(e) = by_id.get(row.id.as_str()) else { continue };
-                    let (pos, dur) = (e["position"].as_f64().unwrap_or(0.0), e["duration"].as_f64().unwrap_or(0.0));
-                    row.watched = e["watched"].as_bool().unwrap_or(false);
-                    row.progress = if dur > 0.0 { (pos / dur).clamp(0.0, 1.0) as f32 } else { 0.0 };
-                    model.set_row_data(i, row);
-                }
-                *page.borrow_mut() = Some(fresh);
+thread_local! {
+    /// The page being shown, kept so season tabs can switch without another round trip.
+    static PAGE: std::rc::Rc<std::cell::RefCell<Option<Detail>>> = Default::default();
+    /// Watch state changed on a page: the home rows behind it are out of date.
+    static HOME_STALE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Bring the ✓ and progress marks of the open show or channel page up to date. Only those changed:
+/// swap in fresh data and patch the visible tiles in place, keeping their already-decoded artwork (no
+/// image fetches or decodes). Returns whether a page is open.
+fn refresh_page_marks(ui: &App, mediad: &str) -> bool {
+    let page = PAGE.with(std::rc::Rc::clone);
+    let Some(id) = page.borrow().as_ref().map(|d| d.id.clone()) else { return false };
+    match load_detail(mediad, &id) {
+        Ok(fresh) => {
+            let model = ui.get_episodes();
+            let by_id: std::collections::HashMap<&str, &Value> = fresh
+                .seasons
+                .iter()
+                .flat_map(|s| s.episodes.iter())
+                .filter_map(|e| Some((e["id"].as_str()?, e)))
+                .collect();
+            for i in 0..model.row_count() {
+                let Some(mut row) = model.row_data(i) else { continue };
+                let Some(e) = by_id.get(row.id.as_str()) else { continue };
+                let (pos, dur) = (e["position"].as_f64().unwrap_or(0.0), e["duration"].as_f64().unwrap_or(0.0));
+                row.watched = e["watched"].as_bool().unwrap_or(false);
+                row.progress = if dur > 0.0 { (pos / dur).clamp(0.0, 1.0) as f32 } else { 0.0 };
+                model.set_row_data(i, row);
             }
-            Err(e) => tracing::warn!(%id, error = %e, "cannot refresh the page after watched toggle"),
+            *page.borrow_mut() = Some(fresh);
         }
+        Err(e) => tracing::warn!(%id, error = %e, "cannot refresh the page's marks"),
+    }
+    true
+}
+
+/// Reload the home rows after something that changed them.
+fn reload_home(ui: &App, mediad: &str, cache: &Path, why: &str) {
+    match load_rows(mediad, cache, true, why) {
+        Ok(rows) => {
+            HOME_STALE.set(false);
+            set_rows_keep_cols(ui, rows);
+        }
+        Err(e) => tracing::warn!(error = %e, why, "cannot reload the rows"),
+    }
+}
+
+/// After a watched toggle: the marks of the open page (the home rows follow once it is left), or the
+/// home rows.
+fn refresh_after_toggle(ui: &App, mediad: &str, cache: &Path) {
+    if refresh_page_marks(ui, mediad) {
+        HOME_STALE.set(true);
     } else {
-        match load_rows(mediad, cache, true, "watched mark") {
-            Ok(rows) => set_rows_keep_cols(ui, rows),
-            Err(e) => tracing::warn!(error = %e, "cannot reload rows after watched toggle"),
-        }
+        reload_home(ui, mediad, cache, "watched mark");
     }
 }
 
@@ -734,7 +778,7 @@ fn show_all(ui: &App, mediad: &str, cache: &Path, row_id: &str, label: SharedStr
                 .map(|a| a.as_slice())
                 .unwrap_or_default()
                 .iter()
-                .map(|it| tile_data(it, None))
+                .map(|it| tile_data(it, row_id, None))
                 .collect();
             // The full list is for finding a title, so it is alphabetical whatever the row's order.
             items.sort_by_cached_key(|t| t.title.to_lowercase());
@@ -1189,6 +1233,7 @@ fn main() -> Result<(), slint::PlatformError> {
     });
     tracing::info!(rows = rows.rows.len(), from_cache = !rows.rows.is_empty(), "rows loaded");
     set_rows(&ui, rows);
+    let came_back = state_dir().join("focus").exists();
     let (r, c) = restore_focus();
     ui.set_sel_row(r.max(0));
     ui.set_sel_col(c.max(0));
@@ -1216,11 +1261,13 @@ fn main() -> Result<(), slint::PlatformError> {
                 match load_rows(&mediad, &cache, true, why) {
                     Ok(rows) => {
                         tracing::info!(rows = rows.rows.len(), why, "rows refreshed from mediad");
+                        // Nobody has moved since the start: open on the first tile of the first
+                        // row, also when that row was not there in the last run.
+                        let untouched = shown.is_none() && !came_back && (ui.get_sel_row(), ui.get_sel_col()) == (0, 0);
                         set_rows_keep_cols(&ui, rows);
-                        let last = ui.get_rows().row_count() as i32 - 1;
-                        ui.set_sel_row(ui.get_sel_row().min(last));
-                        if let Some(r) = ui.get_rows().row_data(ui.get_sel_row().max(0) as usize) {
-                            ui.set_sel_col(ui.get_sel_col().min(r.tiles.row_count() as i32 - 1).max(0));
+                        if untouched {
+                            ui.set_sel_row(0);
+                            ui.set_sel_col(0);
                         }
                         shown = listing;
                     }
@@ -1364,8 +1411,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_quit(|| {
         let _ = slint::quit_event_loop();
     });
-    // The page being shown, kept so season tabs can switch without another round trip.
-    let page: std::rc::Rc<std::cell::RefCell<Option<Detail>>> = Default::default();
+    let page = PAGE.with(std::rc::Rc::clone);
     let remember_page = |id: &str, season: i32, ep: i32| {
         let _ = std::fs::write(state_dir().join("detail"), format!("{id} {season} {ep}"));
     };
@@ -1381,13 +1427,16 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
     {
-        let (weak, page) = (ui.as_weak(), page.clone());
+        let (weak, page, mediad, cache) = (ui.as_weak(), page.clone(), mediad.clone(), cache.clone());
         ui.on_back(move || {
             let Some(ui) = weak.upgrade() else { return };
             applog::debug!("back to the home screen");
             let _ = std::fs::remove_file(state_dir().join("detail"));
             *page.borrow_mut() = None;
             ui.set_detail(false);
+            if HOME_STALE.get() {
+                reload_home(&ui, &mediad, &cache, "watched mark");
+            }
         });
     }
     {
@@ -1412,7 +1461,9 @@ fn main() -> Result<(), slint::PlatformError> {
         let (page, mediad_c, cache_dir, play, cache_c) = (page.clone(), mediad.clone(), cache.join("episodes"), play.clone(), cache.clone());
         // Open a show/channel page, or start the movie/game/video.
         let choose = std::rc::Rc::new(move |ui: &App, tile: &TileData| {
-            if tile.kind == "group" {
+            if !tile.play_id.is_empty() {
+                begin_launch(ui, tile.play_id.as_str(), inproc, &play);
+            } else if tile.kind == "group" {
                 show_all(ui, &mediad_c, &cache_c, tile.id.as_str(), tile.title.clone());
             } else if matches!(tile.kind.as_str(), "show" | "channel") {
                 let opened = open_detail(ui, &mediad_c, tile.id.as_str(), 0, 0, &cache_dir);
@@ -1480,15 +1531,7 @@ fn main() -> Result<(), slint::PlatformError> {
     // decided by the target's current watched state. Shows and seasons are
     // groupings: a show is watched when all its episodes are.
     {
-        let (weak, mediad, page, cache_dir, cache, inproc, play) = (
-            ui.as_weak(),
-            mediad.clone(),
-            page.clone(),
-            cache.join("episodes"),
-            cache.clone(),
-            inproc,
-            play.clone(),
-        );
+        let (weak, mediad, cache) = (ui.as_weak(), mediad.clone(), cache.clone());
         ui.on_menu({
             let (weak, mediad) = (weak.clone(), mediad.clone());
             move || {
@@ -1544,7 +1587,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
                 ui.set_menu_open(false);
                 // Refresh whatever page is open so the ✓/progress marks move.
-                refresh_after_toggle(&ui, &mediad, &page, &cache_dir, &cache, &inproc, &play);
+                refresh_after_toggle(&ui, &mediad, &cache);
             }
         });
     }
@@ -1582,6 +1625,35 @@ static LAUNCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::ne
 #[cfg(test)]
 mod page_tests {
     use super::*;
+
+    #[test]
+    fn the_focus_stays_on_its_title_when_the_rows_change() {
+        let rows = |r: &[(&str, &[&str])]| -> Vec<(String, Vec<String>)> {
+            r.iter().map(|(id, t)| (id.to_string(), t.iter().map(|t| t.to_string()).collect())).collect()
+        };
+        let before = rows(&[("everything", &["a", "b", "c"]), ("movies", &["a", "b"])]);
+        // Continue Watching appears on top: the same title, one row down.
+        let after = rows(&[("continue", &["b"]), ("everything", &["a", "b", "c"]), ("movies", &["a", "b"])]);
+        assert_eq!(follow_focus(&before, &after, 0, 1), (1, 1));
+        assert_eq!(follow_focus(&before, &after, 1, 0), (2, 0));
+        // The title was watched and left: the focus stays in place, inside the row.
+        assert_eq!(follow_focus(&before, &rows(&[("everything", &["a", "b"])]), 0, 2), (0, 1));
+        // The row itself is gone.
+        assert_eq!(follow_focus(&after, &before, 0, 0), (0, 0));
+        assert_eq!(follow_focus(&before, &rows(&[]), 1, 1), (0, 0));
+        // On the top bar.
+        assert_eq!(follow_focus(&before, &after, -1, 1), (-1, 1));
+    }
+
+    #[test]
+    fn a_continue_tile_plays_on_and_the_same_title_elsewhere_opens() {
+        let it = serde_json::json!({ "id": "s-1", "kind": "show", "title": "Show", "label2": "S1 E2",
+            "up_next": { "id": "e-2", "label": "S1 E2", "progress": 0.25, "last_played": 1 } });
+        let tile = tile_data(&it, "continue", None);
+        assert_eq!((tile.play_id.as_str(), tile.progress), ("e-2", 0.25));
+        let tile = tile_data(&it, "tvshows", None);
+        assert_eq!((tile.play_id.as_str(), tile.progress), ("", 0.0));
+    }
 
     #[test]
     fn thumbnails_nearest_the_focus_come_first() {

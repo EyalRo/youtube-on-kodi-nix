@@ -11,6 +11,7 @@ use crate::systems::{SYSTEMS, system_by_id};
 /// the two group rows hold one tile per game system and per release year; a group opens as the
 /// row `games:<system>` or `games:year:<year>`.
 pub const FIXED_ROW_IDS: &[&str] = &[
+    CONTINUE,
     "everything",
     "tvshows",
     "movies",
@@ -19,6 +20,8 @@ pub const FIXED_ROW_IDS: &[&str] = &[
     GROUPS_BY_YEAR,
 ];
 
+/// The home row of titles under way, the last played first.
+pub const CONTINUE: &str = "continue";
 /// The home row of system group tiles.
 pub const GROUPS_BY_SYSTEM: &str = "gamegroups-system";
 /// The home row of release-year group tiles.
@@ -37,6 +40,8 @@ enum SortBy {
     Date,
     /// Oldest `date` first (games: the order they came out).
     OldestDate,
+    /// Last played first (Continue Watching).
+    LastPlayed,
     /// A stable shuffle of the items not yet watched.
     Shuffled,
 }
@@ -49,6 +54,7 @@ struct RowDef {
 
 fn matches(row_id: &str, item: &Item) -> bool {
     match row_id {
+        CONTINUE => item.up_next.is_some(),
         // A mix of what is still to watch: single games are not part of it.
         "everything" => matches!(item.kind, Kind::Movie | Kind::Show | Kind::Channel) && !item.viewed,
         "movies" => item.kind == Kind::Movie && !item.viewed,
@@ -85,6 +91,7 @@ fn playable_game(item: &Item) -> bool {
 
 fn label_of(id: &str) -> &'static str {
     match id {
+        CONTINUE => "Continue watching",
         "everything" => "Everything",
         "movies" => "Movies",
         "tvshows" => "TV shows",
@@ -103,6 +110,7 @@ fn definitions() -> Vec<RowDef> {
             id: (*id).to_string(),
             label: label_of(id).to_string(),
             sort: match *id {
+                CONTINUE => SortBy::LastPlayed,
                 "everything" | "movies" => SortBy::Shuffled,
                 _ => SortBy::Date,
             },
@@ -118,6 +126,11 @@ pub fn sort_newest(items: &mut [Item]) {
 /// Oldest first by `date` (games: the order they came out); undated last; ties by title.
 pub fn sort_oldest(items: &mut [Item]) {
     items.sort_by_cached_key(|i| (i.date.is_none(), i.date, i.title.to_lowercase()));
+}
+
+/// Last played first; ties by title.
+fn sort_last_played(items: &mut [Item]) {
+    items.sort_by_cached_key(|i| (Reverse(i.up_next.as_ref().map(|n| n.last_played)), i.title.to_lowercase()));
 }
 
 fn mix(mut x: u64) -> u64 {
@@ -149,6 +162,7 @@ fn group(id: String, title: String, count: usize, system: Option<String>, date: 
         watched: 0,
         viewed: false,
         unwatched_date: None,
+        up_next: None,
     }
 }
 
@@ -221,6 +235,15 @@ pub fn build_row(row_id: &str, items: &[Item], seed: u64) -> Option<Vec<Item>> {
             SortBy::Date => sort_newest(&mut out),
             SortBy::OldestDate => sort_oldest(&mut out),
             SortBy::Shuffled => sort_shuffled(&mut out, seed),
+            SortBy::LastPlayed => {
+                sort_last_played(&mut out);
+                // Under the title goes what will play, not what kind of title it is.
+                for i in &mut out {
+                    if let Some(n) = &i.up_next {
+                        i.label2 = n.label.clone();
+                    }
+                }
+            }
         }
         return Some(out);
     }
@@ -244,6 +267,7 @@ pub fn build_row(row_id: &str, items: &[Item], seed: u64) -> Option<Vec<Item>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::item::UpNext;
 
     fn d(y: i32, m: u32, day: u32) -> Option<NaiveDate> {
         NaiveDate::from_ymd_opt(y, m, day)
@@ -262,6 +286,7 @@ mod tests {
             watched: 0,
             viewed: false,
             unwatched_date: None,
+            up_next: None,
         }
     }
 
@@ -313,6 +338,25 @@ mod tests {
             ids(&catalog()),
             ["everything", "tvshows", "movies", "channels", "gamegroups-system", "gamegroups-year"]
         );
+    }
+
+    #[test]
+    fn continue_watching_is_first_and_lists_the_last_played_first() {
+        let under_way = |mut i: Item, last_played: i64, label: &str| {
+            i.up_next = Some(UpNext { id: format!("play-{}", i.id), label: label.into(), progress: 0.5, last_played });
+            i
+        };
+        let mut c = catalog();
+        c[0] = under_way(c[0].clone(), 100, "35 min left");
+        c[3] = under_way(c[3].clone(), 300, "S2 E4");
+        c[7] = under_way(c[7].clone(), 200, "5 min left");
+        assert_eq!(ids(&c)[..2], ["continue", "everything"]);
+        let row = build_row(CONTINUE, &c, 1).unwrap();
+        let shown: Vec<_> = row.iter().map(|i| (i.title.as_str(), i.label2.as_str())).collect();
+        assert_eq!(shown, [("Breaking Bad", "S2 E4"), ("New Channel", "5 min left"), ("Alien", "35 min left")]);
+        // Nothing under way: no row on the home screen.
+        assert_eq!(build_row(CONTINUE, &catalog(), 1), Some(vec![]));
+        assert!(!ids(&catalog()).contains(&CONTINUE.to_string()));
     }
 
     #[test]

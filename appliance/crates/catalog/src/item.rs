@@ -116,6 +116,20 @@ pub struct Episode {
     pub art: Option<PathBuf>,
 }
 
+/// What to carry on with in a title that was started: a half-watched movie or episode, or the
+/// episode after the last one watched.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct UpNext {
+    /// The movie or episode to play.
+    pub id: String,
+    /// Display line: "S2 E4" or "35 min left".
+    pub label: String,
+    /// How far into it playback got, 0 to 1; 0 for an episode not started yet.
+    pub progress: f64,
+    /// When the title was last played (Unix seconds): the order of the Continue Watching row.
+    pub last_played: i64,
+}
+
 /// An entry as the row engine sees it, with watch state folded in.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Item {
@@ -136,4 +150,6 @@ pub struct Item {
     pub viewed: bool,
     /// Newest aired episode that is still unwatched.
     pub unwatched_date: Option<NaiveDate>,
+    /// Set while the title is under way (movies, shows, channels).
+    pub up_next: Option<UpNext>,
 }

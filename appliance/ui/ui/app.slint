@@ -18,6 +18,10 @@ export struct TileData {
     has-art: bool,
     /// Everything in it has been watched.
     viewed: bool,
+    /// On Continue Watching: the movie or episode that plays when the tile is chosen, and how far
+    /// into it playback got (0..1).
+    play-id: string,
+    progress: float,
 }
 
 export struct RowData {
@@ -106,6 +110,14 @@ component Poster inherits Rectangle {
         width: parent.width - 24px;
         horizontal-alignment: center;
         vertical-alignment: center;
+    }
+    if data.progress > 0: Rectangle {
+        x: 0;
+        y: parent.height - 10px;
+        width: parent.width;
+        height: 10px;
+        background: #000000a0;
+        Rectangle { x: 0; width: parent.width * data.progress; background: #ffd54a; }
     }
     if data.viewed: Rectangle {
         x: parent.width - 44px;

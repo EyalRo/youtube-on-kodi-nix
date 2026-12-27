@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use catalog::{DateSource, Item, Kind, system_by_id};
+use catalog::{DateSource, Item, Kind, UpNext, system_by_id};
 use chrono::NaiveDate;
 use rusqlite::{Connection, OptionalExtension, params};
 use scanner::Scan;
@@ -117,6 +117,67 @@ fn resume_of(position: f64, duration: f64, watched: bool) -> f64 {
     if watched || !enough { 0.0 } else { position }
 }
 
+/// "S2 E4", as the UI names an episode of a show.
+pub fn episode_label(season: i32, episode: i32) -> String {
+    if season == 0 { format!("Special {episode}") } else { format!("S{season} E{episode}") }
+}
+
+/// "1 h 5 min left"; empty when the length is not known.
+fn left_label(position: f64, duration: f64) -> String {
+    let min = ((duration - position) / 60.0).ceil().max(1.0) as i64;
+    match (duration > 0.0, min / 60, min % 60) {
+        (false, ..) => String::new(),
+        (_, 0, m) => format!("{m} min left"),
+        (_, h, 0) => format!("{h} h left"),
+        (_, h, m) => format!("{h} h {m} min left"),
+    }
+}
+
+fn fraction(position: f64, duration: f64) -> f64 {
+    if duration > 0.0 { (position / duration).clamp(0.0, 1.0) } else { 0.0 }
+}
+
+/// An episode of a show that has been played, for `carry_on`.
+struct Played {
+    id: String,
+    season: i32,
+    episode: i32,
+    watched: bool,
+    position: f64,
+    duration: f64,
+    last_played: Option<i64>,
+}
+
+impl Played {
+    fn in_progress(&self) -> bool {
+        resume_of(self.position, self.duration, self.watched) > 0.0
+    }
+}
+
+/// Which episode to carry on with, from a show's episodes in order: the one played last if it is
+/// half watched, else the first unwatched one after it. A channel has no such order, so only a half
+/// watched video counts. None when nothing was played, or nothing is left after it.
+/// The second value is when the show was last played.
+fn carry_on(episodes: &[Played], channel: bool) -> Option<(&Played, i64)> {
+    let (at, last, when) = episodes
+        .iter()
+        .enumerate()
+        // One that was only opened (or marked unwatched since) says nothing about where the viewer is.
+        .filter(|(_, e)| e.in_progress() || (e.watched && !channel))
+        .filter_map(|(i, e)| Some((i, e, e.last_played?)))
+        .max_by_key(|(i, _, when)| (*when, *i))?;
+    if last.in_progress() {
+        return Some((last, when));
+    }
+    episodes[at + 1..].iter().find(|e| !e.watched && follows(last, e)).map(|e| (e, when))
+}
+
+/// Whether `next` comes after `e` in the show. A second file of the same episode does not, and the
+/// specials (season 0) are not followed by the first season.
+fn follows(e: &Played, next: &Played) -> bool {
+    (next.season, next.episode) > (e.season, e.episode) && (e.season > 0 || next.season == 0)
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Store, StoreError> {
         let conn = Connection::open(path)?;
@@ -209,6 +270,39 @@ impl Store {
         })
     }
 
+    /// The episodes of a show or channel in show order, or (None) of every one that has been played.
+    fn played_episodes(&self, item_id: Option<&str>) -> Result<HashMap<String, Vec<Played>>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT e.item_id, e.id, e.season, e.episode, COALESCE(ps.watched, 0),
+                    COALESCE(ps.position, 0), COALESCE(ps.duration, 0), ps.last_played
+             FROM episodes e LEFT JOIN play_state ps ON ps.id = e.id
+             WHERE CASE WHEN ?1 IS NULL
+                 THEN e.item_id IN (SELECT p.item_id FROM episodes p JOIN play_state s ON s.id = p.id WHERE s.last_played IS NOT NULL)
+                 ELSE e.item_id = ?1 END
+             ORDER BY e.item_id, e.season, e.episode, e.id",
+        )?;
+        let rows = stmt.query_map(params![item_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                Played {
+                    id: r.get(1)?,
+                    season: r.get(2)?,
+                    episode: r.get(3)?,
+                    watched: r.get::<_, i64>(4)? != 0,
+                    position: r.get(5)?,
+                    duration: r.get(6)?,
+                    last_played: r.get(7)?,
+                },
+            ))
+        })?;
+        let mut out: HashMap<String, Vec<Played>> = HashMap::new();
+        for row in rows {
+            let (item, episode) = row?;
+            out.entry(item).or_default().push(episode);
+        }
+        Ok(out)
+    }
+
     /// Every entry as the row engine sees it, with watch state folded in.
     pub fn items(&self) -> Result<Vec<Item>, StoreError> {
         // Per show/channel: episodes watched, and the newest still-unwatched air date.
@@ -243,6 +337,19 @@ impl Store {
                 own.insert(id?);
             }
         }
+        // Half-watched movies.
+        let mut movies: HashMap<String, (f64, f64, i64)> = HashMap::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, position, duration, last_played FROM play_state
+                 WHERE watched = 0 AND position > 0 AND last_played IS NOT NULL",
+            )?;
+            for row in stmt.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))? {
+                let (id, state) = row?;
+                movies.insert(id, state);
+            }
+        }
+        let started = self.played_episodes(None)?;
         let mut stmt = self
             .conn
             .prepare("SELECT id, kind, title, sort_date, date_source, system, art FROM entries")?;
@@ -279,6 +386,27 @@ impl Store {
                     .map_or_else(|| "Game".to_string(), |s| s.name.to_string()),
                 Kind::Group => String::new(),
             };
+            let up_next = match kind {
+                Kind::Movie => movies
+                    .get(&id)
+                    .filter(|(position, duration, _)| resume_of(*position, *duration, false) > 0.0)
+                    .map(|&(position, duration, last_played)| UpNext {
+                        id: id.clone(),
+                        label: left_label(position, duration),
+                        progress: fraction(position, duration),
+                        last_played,
+                    }),
+                Kind::Show | Kind::Channel => {
+                    let channel = kind == Kind::Channel;
+                    started.get(&id).and_then(|e| carry_on(e, channel)).map(|(e, last_played)| UpNext {
+                        id: e.id.clone(),
+                        label: if channel { left_label(e.position, e.duration) } else { episode_label(e.season, e.episode) },
+                        progress: if e.in_progress() { fraction(e.position, e.duration) } else { 0.0 },
+                        last_played,
+                    })
+                }
+                Kind::Game | Kind::Group => None,
+            };
             items.push(Item {
                 id,
                 kind,
@@ -291,6 +419,7 @@ impl Store {
                 watched,
                 viewed,
                 unwatched_date,
+                up_next,
             });
         }
         Ok(items)
@@ -417,36 +546,27 @@ impl Store {
         }))
     }
 
-    /// An in-progress episode (most recently played) first; otherwise the first unwatched in
+    /// The episode to carry on with (see `carry_on`); otherwise the first unwatched in
     /// `episodes_of` order (a show: the earliest; a channel: the newest); otherwise the first,
     /// to replay.
     fn next_episode(&self, item_id: &str) -> Result<Option<PlayInfo>, StoreError> {
+        let channel = self.is_entry(item_id)? == Some(Kind::Channel);
         let episodes = self.episodes_of(item_id)?;
-        let last_played = |id: &str| -> i64 {
-            self.conn
-                .query_row(
-                    "SELECT COALESCE(last_played, 0) FROM play_state WHERE id = ?1",
-                    params![id],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0)
-        };
-        let in_progress = episodes
-            .iter()
-            .filter(|e| !e.watched && resume_of(e.position, e.duration, false) > 0.0)
-            .max_by_key(|e| last_played(&e.id));
-        let pick = in_progress
-            .or_else(|| episodes.iter().find(|e| !e.watched))
-            .or(episodes.first());
+        let played = self.played_episodes(Some(item_id))?.remove(item_id).unwrap_or_default();
+        let under_way = carry_on(&played, channel).map(|(e, _)| e.id.as_str());
+        let pick = under_way.or_else(|| {
+            let first = episodes.iter().find(|e| !e.watched).or(episodes.first());
+            first.map(|e| e.id.as_str())
+        });
         applog::debug!(
             show = %item_id,
             episodes = episodes.len(),
-            in_progress = ?in_progress.map(|e| &e.id),
-            picked = ?pick.map(|e| (&e.id, e.season, e.episode)),
+            under_way = ?under_way,
+            picked = ?pick,
             "picked the episode to play"
         );
         match pick {
-            Some(e) => self.play_info(&e.id),
+            Some(id) => self.play_info(id),
             None => {
                 tracing::warn!(show = %item_id, "nothing to play: the show has no episodes");
                 Ok(None)
@@ -810,6 +930,78 @@ mod tests {
             (p.id.as_str(), p.resume_position, p.kind),
             ("e-3", 600.0, "episode")
         );
+    }
+
+    /// (what plays, label, progress) of every title under way, the last played first.
+    fn under_way(s: &Store) -> Vec<(String, String, f64)> {
+        catalog::build_row(catalog::CONTINUE, &s.items().unwrap(), 1)
+            .unwrap()
+            .into_iter()
+            .map(|i| i.up_next.unwrap())
+            .map(|n| (n.id, n.label, n.progress))
+            .collect()
+    }
+
+    /// `save_progress` at a given time.
+    fn played_at(s: &mut Store, id: &str, position: f64, when: i64) {
+        s.save_progress(id, position, 1200.0).unwrap();
+        s.conn.execute("UPDATE play_state SET last_played = ?2 WHERE id = ?1", params![id, when]).unwrap();
+    }
+
+    #[test]
+    fn continue_watching_holds_half_watched_titles_and_next_episodes() {
+        let mut s = store();
+        assert!(under_way(&s).is_empty(), "nothing was played yet");
+        played_at(&mut s, "m-1", 300.0, 100);
+        played_at(&mut s, "e-1", 1200.0, 200); // watched to the end: the next one is up
+        played_at(&mut s, "e-c1", 600.0, 150);
+        assert_eq!(
+            under_way(&s),
+            [
+                ("e-2".to_string(), "S1 E2".to_string(), 0.0),
+                ("e-c1".to_string(), "10 min left".to_string(), 0.5),
+                ("m-1".to_string(), "15 min left".to_string(), 0.25),
+            ]
+        );
+        // Half an episode in: that one, with its progress.
+        played_at(&mut s, "e-2", 600.0, 300);
+        assert_eq!(under_way(&s)[0], ("e-2".to_string(), "S1 E2".to_string(), 0.5));
+        assert_eq!(s.play_info("s-1").unwrap().unwrap().id, "e-2");
+    }
+
+    #[test]
+    fn continue_watching_drops_what_is_finished_or_barely_started() {
+        let mut s = store();
+        played_at(&mut s, "m-1", 10.0, 100);
+        assert!(under_way(&s).is_empty(), "ten seconds in is not watching");
+        played_at(&mut s, "m-1", 1200.0, 100);
+        played_at(&mut s, "e-3", 1200.0, 200);
+        played_at(&mut s, "e-c2", 1200.0, 300);
+        // The movie is watched, nothing follows the last episode, and a channel has no next video.
+        assert!(under_way(&s).is_empty(), "{:?}", under_way(&s));
+        // Played again after that: marked unwatched, the show is not under way any more.
+        played_at(&mut s, "e-1", 1200.0, 400);
+        assert_eq!(under_way(&s).len(), 1);
+        s.set_watched("s-1", None, false).unwrap();
+        assert!(under_way(&s).is_empty());
+    }
+
+    #[test]
+    fn the_next_episode_follows_the_last_one_played_not_the_first_gap() {
+        let mut s = store();
+        // Joined the show at episode 2: episode 1 is not what comes next.
+        played_at(&mut s, "e-2", 1200.0, 100);
+        assert_eq!(under_way(&s)[0].0, "e-3");
+        assert_eq!(s.play_info("s-1").unwrap().unwrap().id, "e-3");
+    }
+
+    #[test]
+    fn labels_say_what_is_left() {
+        assert_eq!(left_label(0.0, 3900.0), "1 h 5 min left");
+        assert_eq!(left_label(0.0, 7200.0), "2 h left");
+        assert_eq!(left_label(50.0, 60.0), "1 min left");
+        assert_eq!(left_label(50.0, 0.0), "");
+        assert_eq!(episode_label(0, 3), "Special 3");
     }
 
     #[test]
