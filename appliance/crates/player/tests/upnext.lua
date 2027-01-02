@@ -4,6 +4,7 @@
 local messages, timers, commands, properties, osd
 
 local mp = {}
+function mp.get_time() return 0 end
 function mp.get_property() return nil end
 function mp.get_property_number() return nil end
 function mp.get_property_native(name) return properties[name] end
@@ -23,6 +24,7 @@ end
 mp.add_timeout = timer
 mp.add_periodic_timer = timer
 package.loaded["mp"] = mp
+package.loaded["mp.msg"] = { info = function() end }
 
 local function fresh()
     messages, timers, commands, properties, osd = {}, {}, {}, {}, ""

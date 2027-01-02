@@ -39,13 +39,14 @@ pkgs.testers.runNixOSTest {
     def ui_log():
         return machine.succeed("journalctl -u ui.service --no-pager -o cat")
 
-    def start_ui():
+    def start_ui(dim=300):
         machine.succeed(
             "systemd-run --unit=ui --collect"
             " -E HOME=/root -E XDG_RUNTIME_DIR=/run/user-ui -E LIBSEAT_BACKEND=builtin"
             " -E LIBGL_ALWAYS_SOFTWARE=1 -E MESA_LOADER_DRIVER_OVERRIDE=llvmpipe -E WLR_RENDERER=pixman -E WLR_NO_HARDWARE_CURSORS=1"
             " -E SLINT_BACKEND=winit -E SLINT_SCALE_FACTOR=1"
             " -E UI_HANDOFF=child -E UI_PLAY=play -E PLAYER_WAYLAND=1"
+            f" -E DIM_AFTER_SECS={dim}"
             " -E PLAYER_MPV_ARGS='--vo=gpu --profile=fast --ao=null --hwdec=no' -E PLAYER_AUDIO_DEVICE=alsa/default"
             ${pkgs.lib.optionalString (retroarch != null) ''" -E PLAYER_RETROARCH=${retroarch}/bin/retroarch -E PLAYER_CORE_DIR=${retroarch}/lib/retroarch/cores"''}
             " -E PATH=/run/current-system/sw/bin"
@@ -203,5 +204,36 @@ pkgs.testers.runNixOSTest {
         machine.sleep(1)
         machine.send_key("ret")
         machine.wait_until_succeeds("journalctl -u ui.service --no-pager -o cat | grep -q 'handing the display to play'", timeout=30)
+
+    # How often the UI or the player (whose lines come through mpv's log) has said `text`.
+    def said(text, times):
+        machine.wait_until_succeeds(f"test $(journalctl -u ui.service --no-pager -o cat | grep -c '{text}') -ge {times}", timeout=60)
+
+    with subtest("a menu and a paused video dim when nobody presses anything, and a press only wakes them"):
+        machine.succeed("systemctl stop ui.service")
+        machine.succeed("journalctl --rotate && journalctl --vacuum-time=1s")
+        start_ui(dim=10)
+        said("rows refreshed from mediad", 1)
+        said("screen dimmed", 1)
+        machine.sleep(1)
+        machine.screenshot("cage-11-menu-dimmed")
+        machine.send_key("ret")
+        said("brought the screen back", 1)
+        machine.sleep(2)
+        machine.screenshot("cage-12-menu-woken")
+        assert "handing the display to play" not in ui_log(), ui_log()
+        machine.send_key("ret")
+        said("handing the display to play", 1)
+        machine.wait_until_succeeds("pgrep -x play", timeout=30)
+        shown("cage-13-playing", "playing frame is blank")
+        machine.send_key("ret")  # pause
+        said("screen dimmed", 2)
+        machine.sleep(1)
+        machine.screenshot("cage-14-paused-dimmed")
+        machine.send_key("ret")
+        said("brought the screen back", 2)
+        machine.sleep(1)
+        machine.screenshot("cage-15-paused-woken")
+        machine.succeed("pgrep -x play")
   '';
 }

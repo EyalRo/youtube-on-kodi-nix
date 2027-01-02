@@ -20,6 +20,8 @@ mod bluez;
 mod gamepad;
 // Generated posters for the game group tiles.
 mod groups;
+// When the screen dims.
+mod idle;
 // The words of the details view.
 mod info;
 // Whether the library (mediad, and so the NAS) can be used yet.
@@ -355,6 +357,7 @@ fn launch(ui: &App, id: &str, inproc: bool, play: &str) {
         let status = Command::new(play).arg(id).status();
         PLAYING.store(false, std::sync::atomic::Ordering::SeqCst);
         sound::resume();
+        IDLE.with_borrow_mut(|i| i.back(Instant::now()));
         match &status {
             Ok(s) if s.success() => tracing::info!(?status, "play returned"),
             _ => tracing::error!(?status, %id, "play failed"),
@@ -1198,6 +1201,37 @@ fn abs_range(fd: i32, code: u16) -> (i32, i32) {
     if r == 0 && info[2] > info[1] { (info[1], info[2]) } else { (0, 255) }
 }
 
+thread_local! {
+    /// The presses on the menus; only the UI thread has them.
+    static IDLE: std::cell::RefCell<idle::Idle> = std::cell::RefCell::new(idle::Idle::new(Instant::now()));
+}
+
+/// Count a press; whether it only brings a dimmed screen back. `light` shows the screen as it is.
+fn only_wakes(light: impl Fn(bool)) -> bool {
+    let wakes = IDLE.with_borrow_mut(|i| i.pressed(Instant::now()));
+    if wakes {
+        tracing::info!("a press brought the screen back");
+        light(false);
+    }
+    wakes
+}
+
+/// Dim the screen once nobody has pressed anything for a while. Keep the timer for as long as the
+/// screen is there.
+fn dim_when_idle(light: impl Fn(bool) + 'static) -> slint::Timer {
+    let timer = slint::Timer::default();
+    let mut was = false;
+    timer.start(slint::TimerMode::Repeated, Duration::from_secs(1), move || {
+        let dimmed = IDLE.with_borrow_mut(|i| i.look(Instant::now()));
+        if dimmed && !was {
+            tracing::info!("screen dimmed");
+            light(true);
+        }
+        was = dimmed;
+    });
+    timer
+}
+
 /// Make the UI see a navigation key from a game controller.
 fn press_nav<T: slint::ComponentHandle + 'static>(ui: &slint::Weak<T>, nav: gamepad::Nav) {
     use slint::platform::{Key, WindowEvent};
@@ -1217,12 +1251,14 @@ fn press_nav<T: slint::ComponentHandle + 'static>(ui: &slint::Weak<T>, nav: game
     });
 }
 
-/// Where the input watchers send what they read: a game controller's navigation, and a remote's
-/// Back, Home and menu buttons (slot 0, 1, 2). The UI and the game menu each supply their own.
+/// Where the input watchers send what they read: a game controller's navigation, a remote's Back,
+/// Home and menu buttons (slot 0, 1, 2), and a controller's other buttons, which do nothing but
+/// wake a dimmed screen. The UI and the game menu each supply their own.
 #[derive(Clone)]
 struct Sink {
     nav: std::sync::Arc<dyn Fn(gamepad::Nav) + Send + Sync>,
     button: std::sync::Arc<dyn Fn(usize) + Send + Sync>,
+    other: std::sync::Arc<dyn Fn() + Send + Sync>,
 }
 
 /// Read one input device for as long as it exists. A game controller drives the UI like arrow keys;
@@ -1272,6 +1308,8 @@ fn watch_device(path: PathBuf, sink: Sink, watched: std::sync::Arc<std::sync::Mu
                 if let Some(nav) = pad.event(kind, code, value) {
                     applog::debug!(?nav, "game controller navigation");
                     (sink.nav)(nav);
+                } else if kind == 1 && value == 1 {
+                    (sink.other)();
                 }
                 continue;
             }
@@ -1352,12 +1390,25 @@ fn game_menu() -> Result<(), slint::PlatformError> {
     if let Some(mut tick) = sound::tick_player(false) {
         ui.on_moved(move || tick());
     }
-    let (nav_ui, button_ui) = (ui.as_weak(), ui.as_weak());
+    let weak = ui.as_weak();
+    ui.on_pressed(move || only_wakes(|d| weak.unwrap().set_dimmed(d)));
+    let weak = ui.as_weak();
+    let _dim = dim_when_idle(move |d| weak.unwrap().set_dimmed(d));
+    let (nav_ui, button_ui, other_ui) = (ui.as_weak(), ui.as_weak(), ui.as_weak());
     watch_remote(Sink {
         nav: std::sync::Arc::new(move |nav| press_nav(&nav_ui, nav)),
         // Back, Home and menu again close the menu: the game resumes.
         button: std::sync::Arc::new(move |_| {
-            let _ = button_ui.upgrade_in_event_loop(|ui| ui.invoke_resume());
+            let _ = button_ui.upgrade_in_event_loop(|ui| {
+                if !ui.invoke_pressed() {
+                    ui.invoke_resume();
+                }
+            });
+        }),
+        other: std::sync::Arc::new(move || {
+            let _ = other_ui.upgrade_in_event_loop(|ui| {
+                ui.invoke_pressed();
+            });
         }),
     });
     ui.run()?;
@@ -1521,6 +1572,10 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
+    let weak = ui.as_weak();
+    ui.on_pressed(move || only_wakes(|d| weak.unwrap().set_dimmed(d)));
+    let weak = ui.as_weak();
+    let _dim = dim_when_idle(move |d| weak.unwrap().set_dimmed(d));
     if let Some(mut tick) = sound::tick_player(true) {
         ui.on_moved(move || tick());
     }
@@ -1902,15 +1957,21 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     }
     {
-        let (nav_ui, button_ui) = (ui.as_weak(), ui.as_weak());
+        let (nav_ui, button_ui, other_ui) = (ui.as_weak(), ui.as_weak(), ui.as_weak());
         watch_remote(Sink {
             nav: std::sync::Arc::new(move |nav| press_nav(&nav_ui, nav)),
             // Back, Home and the menu button of a remote (slot 0, 1, 2).
             button: std::sync::Arc::new(move |slot| {
                 let _ = button_ui.upgrade_in_event_loop(move |ui| match slot {
+                    _ if ui.invoke_pressed() => {}
                     0 => ui.invoke_go_back(),
                     1 => ui.invoke_go_home(),
                     _ => ui.invoke_menu(),
+                });
+            }),
+            other: std::sync::Arc::new(move || {
+                let _ = other_ui.upgrade_in_event_loop(|ui| {
+                    ui.invoke_pressed();
                 });
             }),
         });

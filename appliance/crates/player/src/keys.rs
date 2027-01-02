@@ -36,9 +36,11 @@ pub fn key_name(code: u16, repeat: bool) -> Option<&'static str> {
 }
 
 /// The mpv IPC command for a key. Stop goes straight to mpv, so it still works if the overlay
-/// script is not running; everything else goes to the script (`pausemenu.lua`).
+/// script is not running; everything else goes to the script (`pausemenu.lua`). A press that does
+/// nothing during playback (a game controller's buttons, say) is sent as `other`: it still brings
+/// a dimmed screen back.
 pub fn command_for(code: u16, repeat: bool) -> Option<Value> {
-    key_name(code, repeat).map(|name| match name {
+    key_name(code, repeat).or((!repeat).then_some("other")).map(|name| match name {
         "stop" => json!({ "command": ["quit"] }),
         _ => json!({ "command": ["script-message-to", "pausemenu", "key", name] }),
     })
@@ -137,5 +139,11 @@ mod tests {
         assert_eq!(key_name(16, false), Some("stop"));
         assert_eq!(key_name(106, true), Some("right"), "a held direction repeats");
         assert_eq!(key_name(30, false), None); // KEY_A
+        assert_eq!(
+            cmd(304, false).as_deref(), // BTN_SOUTH
+            Some(r#"{"command":["script-message-to","pausemenu","key","other"]}"#),
+            "any button wakes a dimmed screen"
+        );
+        assert_eq!(cmd(30, true), None);
     }
 }
