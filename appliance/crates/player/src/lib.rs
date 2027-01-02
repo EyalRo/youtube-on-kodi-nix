@@ -702,13 +702,12 @@ mod tests {
         ));
     }
 
-    /// The overlay script against a stand-in for mpv: what the buttons do while the next episode waits.
-    #[test]
-    fn the_overlay_counts_down_to_the_next_episode() {
+    /// Run the overlay script against a stand-in for mpv, as `tests/<test>` does.
+    fn overlay(test: &str) {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("pausemenu.lua");
         std::fs::write(&script, PAUSE_MENU).unwrap();
-        let test = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/upnext.lua");
+        let test = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join(test);
         let Some(lua) = ["lua5.2", "lua52", "lua", "luajit"]
             .into_iter()
             .find(|l| Command::new(l).arg("-v").output().is_ok())
@@ -718,6 +717,17 @@ mod tests {
         };
         let out = Command::new(lua).arg(&test).arg(&script).output().unwrap();
         assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// What the buttons do while the next episode waits.
+    #[test]
+    fn the_overlay_counts_down_to_the_next_episode() {
+        overlay("upnext.lua");
+    }
+
+    #[test]
+    fn a_paused_video_is_dimmed_and_the_next_press_wakes_it() {
+        overlay("dim.lua");
     }
 
     #[test]

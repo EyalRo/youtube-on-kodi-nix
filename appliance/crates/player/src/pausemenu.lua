@@ -8,11 +8,15 @@
 -- When an episode has ended the player sends `up-next` with the episode that follows: the overlay
 -- counts down, then plays it in the same window.
 --
+-- A video that stays paused dims the screen after five minutes without a press; the next press
+-- only brings the picture back.
+--
 -- Remote buttons arrive from the player as `script-message-to pausemenu key <name>` (see
 -- keys.rs), because the player reads the input devices itself; mpv hears no keyboard. So this
 -- script owns what each button does, in the overlay and out of it.
 
 local mp = require "mp"
+local msg = require "mp.msg"
 
 local W, H = 1280, 720
 local SHOW_AFTER_SEEK = 2.5
@@ -43,6 +47,14 @@ local bar_timer
 local COUNTDOWN = 10 -- seconds until the next episode plays by itself
 local upcoming -- the next episode: label, title, path, start, left (seconds), cursor
 local next_timer
+-- Seconds without a press before a paused video is dimmed; 0 never dims. The UI's menus read the
+-- same variable (ui/src/idle.rs).
+local DIM_AFTER = tonumber(os.getenv("DIM_AFTER_SECS") or "") or 300
+local DIM_ALPHA = 0x40 -- of the black over the picture: 0 is opaque, 0xFF invisible
+local SAME_PRESS = 0.3 -- a remote is several devices: what follows a wake this closely is that press
+local dimmed = false
+local dim_timer
+local woken -- when a press last brought the screen back
 
 local function esc(s)
     return (tostring(s):gsub("\\", "\\\239\187\191"):gsub("{", "\\{"):gsub("\n", " "))
@@ -281,6 +293,9 @@ local function render()
     elseif mode == "next" then
         draw_next()
     end
+    if dimmed then
+        rect(0, 0, W, H, "000000", DIM_ALPHA)
+    end
     mp.set_osd_ass(W, H, table.concat(ass, "\n"))
 end
 
@@ -298,6 +313,30 @@ local function set_mode(m)
         end)
     end
     render()
+end
+
+-- Dimming ---------------------------------------------------------------------------------
+
+-- Light the screen, and count from now if the video is paused (also behind the settings and
+-- "Stop playing?"). Nothing is counted while it plays.
+local function stay_lit()
+    if dim_timer then
+        dim_timer:kill()
+        dim_timer = nil
+    end
+    if dimmed then
+        dimmed = false
+        render()
+        msg.info("a press brought the screen back")
+    end
+    if DIM_AFTER > 0 and mode ~= "next" and mp.get_property_native("pause") then
+        dim_timer = mp.add_timeout(DIM_AFTER, function()
+            dim_timer = nil
+            dimmed = true
+            render()
+            msg.info("screen dimmed")
+        end)
+    end
 end
 
 -- Behavior --------------------------------------------------------------------------------
@@ -438,6 +477,7 @@ mp.register_script_message("up-next", function(label, title, path, start)
     stop_countdown()
     upcoming = { label = label, title = title, path = path, start = tonumber(start) or 0, left = COUNTDOWN, cursor = 1 }
     set_mode("next")
+    stay_lit()
     next_timer = mp.add_periodic_timer(1, function()
         upcoming.left = upcoming.left - 1
         if upcoming.left <= 0 then
@@ -498,6 +538,13 @@ local function playback_key(name)
 end
 
 mp.register_script_message("key", function(name)
+    if dimmed then
+        woken = mp.get_time()
+    end
+    stay_lit()
+    if woken and mp.get_time() - woken < SAME_PRESS and name ~= "stop" then
+        return
+    end
     if name == "stop" then
         mp.commandv("quit")
     elseif mode == "menu" then
@@ -514,6 +561,7 @@ mp.register_script_message("key", function(name)
 end)
 
 mp.observe_property("pause", "bool", function(_, paused)
+    stay_lit()
     settings_focus = false
     if (paused and mode == "confirm") or mode == "next" then
         return -- the pause the dialog itself asked for; between episodes nothing plays

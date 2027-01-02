@@ -180,6 +180,15 @@ component Glyph inherits Path {
     stroke-line-cap: round;
 }
 
+// Over everything once nobody has pressed a button for a while (src/idle.rs).
+component Dim inherits Rectangle {
+    x: 0;
+    y: 0;
+    width: 100%;
+    height: 100%;
+    background: #000000c0;
+}
+
 // One bar button: a glyph in a rounded square; yellow ring when focused, red when armed.
 component BarButton inherits Rectangle {
     in property <bool> focused;
@@ -341,6 +350,10 @@ export component App inherits Window {
     // to the screen.
     in property <int> frame-mark;
     pure callback frame-drawn(int) -> color;
+    // Nobody has pressed a button for a while (src/idle.rs). Every button asks `pressed` first: it
+    // answers whether the press only brought the screen back.
+    in property <bool> dimmed: false;
+    callback pressed() -> bool;
     // True from choosing a video until the display is handed over: a full-screen spinner that
     // swallows the remote.
     in-out property <bool> loading: false;
@@ -573,6 +586,7 @@ export component App inherits Window {
     fs := FocusScope {
         key-pressed(e) => {
             key-debug(e.text);
+            if (pressed()) { return accept; }
             if (loading) { return accept; }
             if (menu-open) {
                 if (e.text == Key.Return) { menu-activate(menu-sel); }
@@ -1713,6 +1727,8 @@ export component App inherits Window {
         }
     }
 
+    if dimmed: Dim { }
+
     // Must stay the last item: it is drawn after everything else (see `frame-drawn`).
     Rectangle {
         x: 0;
@@ -1729,12 +1745,15 @@ export component GameMenu inherits Window {
     callback resume();
     callback exit-game();
     callback moved();
+    in property <bool> dimmed: false;
+    callback pressed() -> bool;
     background: #000000b8;
     forward-focus: fs;
     default-font-size: 22px;
 
     fs := FocusScope {
         key-pressed(e) => {
+            if (pressed()) { return accept; }
             if (e.text == Key.UpArrow) { if (sel > 0) { sel -= 1; moved(); } }
             else if (e.text == Key.DownArrow) { if (sel < 1) { sel += 1; moved(); } }
             else if (e.text == Key.Return) { if (sel == 0) { resume(); } else { exit-game(); } }
@@ -1782,4 +1801,6 @@ export component GameMenu inherits Window {
             horizontal-alignment: center;
         }
     }
+
+    if dimmed: Dim { }
 }

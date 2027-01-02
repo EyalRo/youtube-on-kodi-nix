@@ -40,9 +40,9 @@ pkgs.testers.runNixOSTest {
     def progress(i, pos, dur):
         machine.succeed(f"curl -sf -XPOST -H 'content-type: application/json' -d '{{\"position\":{pos},\"duration\":{dur}}}' {API}/items/{i}/progress")
 
-    def start_play(i, extra=""):
+    def start_play(i, extra="", dim=300):
         machine.succeed("rm -f /tmp/play-*.sock")
-        machine.succeed(f"(PLAYER_MPV_ARGS='--vo=null --ao=null --hwdec=no {extra}' play {i} >/tmp/play.log 2>&1 &)")
+        machine.succeed(f"(DIM_AFTER_SECS={dim} PLAYER_MPV_ARGS='--vo=null --ao=null --hwdec=no {extra}' play {i} >/tmp/play.log 2>&1 &)")
         machine.wait_until_succeeds("ls /tmp/play-*.sock", timeout=30)
         return machine.succeed("ls /tmp/play-*.sock").strip()
 
@@ -83,6 +83,18 @@ pkgs.testers.runNixOSTest {
         stopped()
         pos = api(f"/items/{long_id}/play")["resume_position"]
         assert pos >= 100, pos
+
+    with subtest("a paused video is dimmed, and the next press only brings the picture back"):
+        sock = start_play(long_id, "--pause", dim=5)
+        machine.wait_until_succeeds("grep -q 'screen dimmed' /tmp/play.log", timeout=60)
+        mpv(sock, "script-message-to", "pausemenu", "key", "ok")
+        machine.wait_until_succeeds("grep -q 'brought the screen back' /tmp/play.log", timeout=30)
+        machine.sleep(1)
+        assert '"data":true' in mpv(sock, "get_property", "pause")
+        mpv(sock, "script-message-to", "pausemenu", "key", "ok")
+        machine.wait_until_succeeds(f"echo '{{\"command\":[\"get_property\",\"pause\"]}}' | socat - UNIX-CONNECT:{sock} | grep -q '\"data\":false'", timeout=30)
+        mpv(sock, "quit")
+        stopped()
 
     with subtest("playing to the end marks the item watched"):
         machine.succeed(f"timeout 60 play {short_id}")
