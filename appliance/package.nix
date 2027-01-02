@@ -5,7 +5,7 @@
 
 rustPlatform.buildRustPackage {
   pname = "media-appliance";
-version = "0.9.0";
+version = "0.10.0";
 
   src = lib.fileset.toSource {
     root = ./.;
@@ -21,7 +21,7 @@ version = "0.9.0";
   # The player links libmpv in-process (the `mpv` crate #[link]s libmpv.so, which ships
   # in mpv-unwrapped's .out output).
   buildInputs = [ mpv-unwrapped ];
-  # Runs the overlay script's test (crates/player/tests/upnext.lua).
+  # Runs the overlay script's test (crates/player/tests/*.lua).
   nativeCheckInputs = [ lua5_2 ];
 
   preBuild = lib.optionalString debug ''
